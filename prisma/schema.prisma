@@ -1,0 +1,67 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model InstagramAccount {
+  id            String           @id @default(cuid())
+  username      String           @unique
+  niche         String?
+  active        Boolean          @default(true)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  tiktokSources TikTokSource[]
+  postedVideos  PostedVideo[]
+}
+
+model TikTokSource {
+  id                  String            @id @default(cuid())
+  instagramAccountId  String
+  handle              String
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+
+  instagramAccount    InstagramAccount  @relation(fields: [instagramAccountId], references: [id])
+  postedVideos        PostedVideo[]
+  
+  @@index([instagramAccountId])
+  @@unique([instagramAccountId, handle])
+}
+
+model PostedVideo {
+  id                 String           @id @default(cuid())
+  instagramAccountId String
+  tiktokSourceId     String
+  tiktokPostId       String
+  caption            String?
+  title              String?
+  hashtags           String?
+  downloadedPath     String?
+  transformedPath    String?
+  status             PostStatus        @default(SUCCESS)
+  errorMessage       String?
+  createdAt          DateTime          @default(now())
+  firstPostedAt      DateTime?
+
+  instagramAccount   InstagramAccount  @relation(fields: [instagramAccountId], references: [id])
+  tiktokSource       TikTokSource      @relation(fields: [tiktokSourceId], references: [id])
+
+  @@unique([instagramAccountId, tiktokPostId])
+}
+
+enum PostStatus {
+  SUCCESS
+  FAILED
+  SKIPPED
+}
