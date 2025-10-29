@@ -24,6 +24,7 @@ import re
 import shlex
 import subprocess
 from typing import Tuple, List, Optional
+import random
 import json
 
 from tsv_grouping import group_words_by_punctuation
@@ -38,7 +39,7 @@ except Exception:
 # -----------------------------
 
 # --- Paths (stubs; all relative to project root) ---
-INPUT_MP4              = "Commit, put your heart into it.mp4"
+INPUT_MP4              = "You_re going to go through this pain.mp4"
 OUTRO_MP4              = "outro.mp4"
 BACKGROUND_AUDIO       = "jhené aiko - stay ready (instrumental).mp3"
 WORK_AUDIO_WAV         = "work_audio.wav"
@@ -98,6 +99,10 @@ MONTSERRAT_MAX_STROKE  = 4.0
 
 # --- Font thickness (weight: 100–900) ---
 MONTSERRAT_WEIGHT      = 800   # Captions weight
+
+# --- Group rendering hold ---
+# Extra seconds to keep each word group on screen after its last word ends
+GROUP_HOLD_EXTRA       = 0.300
 
 # --- Video grading (0–100 controls) ---
 # Amount of grayscale to apply (0=no change, 100=full grayscale)
@@ -260,7 +265,6 @@ def write_ass_groups_karaoke(
     footer_outline = normalize_0_100(FOOTER_STROKE, MONTSERRAT_MAX_STROKE)
     footer_shadow  = normalize_0_100(FOOTER_SHADOW, MONTSERRAT_MAX_SHADOW)
 
-    # Styles: normal and larger for motivational
     size_norm = CAPTION_FONT_SIZE
     size_big  = int(round(CAPTION_FONT_SIZE * 1.25))
 
@@ -306,8 +310,8 @@ def write_ass_groups_karaoke(
         f.write("[Events]\n")
         f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
-        # Render per group: if motivational -> kinetic layout; else -> center karaoke line
-        from kinetic_presets import generate_layout
+        from kinetic_presets import generate_layout, _measure_word_width
+
         for idx, grp in enumerate(groups):
             if not grp:
                 continue
@@ -315,7 +319,7 @@ def write_ass_groups_karaoke(
             is_motiv = (idx < len(motivational) and motivational[idx])
 
             if is_motiv:
-                # Merge punctuation tokens into previous word to align with presets
+                # Merge punctuation tokens into previous word
                 merged: List[Tuple[float, float, str]] = []
                 for s, e, t in grp:
                     tok = (t or "").strip()
@@ -324,16 +328,15 @@ def write_ass_groups_karaoke(
                         merged[-1] = (ps, max(pe, e), pt + tok)
                     else:
                         merged.append((s, e, tok))
-
                 if not merged:
                     continue
 
                 g_start = merged[0][0]
-                g_end   = merged[-1][1]
+                g_end   = merged[-1][1] + GROUP_HOLD_EXTRA
                 if g_end <= g_start:
                     g_end = g_start + 0.01
 
-                layout_list = generate_layout([tok for (_s, _e, tok) in merged])
+                layout_list = generate_layout([tok for (_s, _e, tok) in merged], play_res_x, play_res_y)
                 group_scale = 1.25
 
                 for wi, (s, _e, tok) in enumerate(merged):
@@ -345,24 +348,12 @@ def write_ass_groups_karaoke(
                     split_mode = str(layout.get("split_mode", "")).lower()
                     scale = float(layout.get("scale", 1.0)) * group_scale
 
-                    # --- base positioning (center-based layout) ---
                     cx = play_res_x / 2.0 + rel_x * (play_res_x / 2.0)
                     cy = play_res_y / 2.0 + rel_y * (play_res_y / 2.0)
                     fs = max(6, int(round(CAPTION_FONT_SIZE * scale)))
                     bflag = 1 if weight >= 600 else 0
                     bord = outline_width * (0.5 if split_mode == "half_outline" else 1.0)
                     shad = shadow_depth
-
-                    from PIL import ImageFont
-                    from kinetic_presets import _measure_word_width  # re-use accurate width logic
-                    width_px = _measure_word_width(tok, font, scale)
-                    # Convert pixel width to normalized coordinate space
-                    width_norm = (width_px / play_res_x) * 0.5  # half width in normalized space
-                    # Adjust center offset based on side (right vs left of screen center)
-                    if rel_x >= 0:
-                        cx += width_norm * 3  # push right-hand words further right
-                    else:
-                        cx -= width_norm * 3  # pull left-hand words slightly left
 
                     start = srt_time_from_seconds(s)
                     end   = srt_time_from_seconds(g_end)
@@ -371,10 +362,11 @@ def write_ass_groups_karaoke(
                         f"{ass_escape(tok)}"
                     )
                     f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{text}\n")
+
             else:
-                # Centered karaoke-style: one Dialogue per group with per-token alpha-in
+                # Centered karaoke-style
                 g_start = grp[0][0]
-                g_end   = grp[-1][1]
+                g_end   = grp[-1][1] + GROUP_HOLD_EXTRA
                 if g_end <= g_start:
                     g_end = g_start + 0.01
 
@@ -393,14 +385,14 @@ def write_ass_groups_karaoke(
                 end   = srt_time_from_seconds(g_end)
                 f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{line_text}\n")
 
-        # Footer event
+        # Footer
         if footer_pos_y is not None and FOOTER_TEXT:
             cx = play_res_x / 2.0
             start = srt_time_from_seconds(0.0)
             end   = srt_time_from_seconds(24 * 3600.0)
             footer_payload = f"{{\\an2\\pos({cx:.1f},{footer_pos_y:.1f})}}{ass_escape(FOOTER_TEXT)}"
             f.write(f"Dialogue: 0,{start},{end},Footer,,0000,0000,0000,,{footer_payload}\n")
-
+            
 # -----------------------------
 # ====== MAIN RENDER BUILD ====
 # -----------------------------
@@ -418,7 +410,9 @@ def build_main_with_subs_footer_reveal(input_mp4: str, ass_path: str, output_mp4
     bot_bar  = f"color=s={CANVAS_W}x{CANVAS_H//2}:c=black@1:d={bars_dur}[bot]"
 
     # Pre-process INPUT_MP4 only (grayscale/darken) using eq filter
-    gray_amt = max(0.0, min(1.0, 1.0 - (float(VIDEO_GRAY_0_100) / 100.0)))  # saturation
+    # Randomize grayscale strength between 40-60
+    gray_pct = random.uniform(40.0, 60.0)
+    gray_amt = max(0.0, min(1.0, 1.0 - (gray_pct / 100.0)))  # saturation
     dark_b   = -normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_BRIGHTNESS)       # brightness (<= 0)
     dark_g   = 1.0 + normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_GAMMA)       # gamma (>= 1)
 

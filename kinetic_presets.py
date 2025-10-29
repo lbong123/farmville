@@ -1,20 +1,12 @@
-# kinetic_presets_v10.py
-# Center-based horizontal spacing for paired words (fixes overlap in ASS center anchoring)
-
 import random
-import math
 from typing import List, Dict
 from PIL import ImageFont
 
 # === CONFIGURATION ===
-
 FONT_PATHS = {
     "Montserrat": "Montserrat-VariableFont_wght.ttf",
     "Petit Formal Script": "PetitFormalScript-Regular.ttf",
 }
-
-CANVAS_W = 1080
-CANVAS_H = 1920
 
 SCALE_MIN = 1.8
 SCALE_MAX = 3.6
@@ -25,12 +17,12 @@ SPLIT_MODE_PROB = 0.5
 MULTI_COLUMN_PROB = 0.6
 DOUBLE_WORD_LINE_BASE = 0.7
 
-WIDTH_PADDING_PX = 25   # base padding between words
-WIDTH_MULTIPLIER = 1.1  # slight safety multiplier
+WIDTH_PADDING_PX = 15
+WIDTH_MULTIPLIER = 1.8
 ANCHOR_CHOICES = ["left", "center", "right"]
 
-FONT_WEIGHTS = [400, 500, 600, 700, 800, 900]
-TAIL_LETTERS = set("fgjkpqy")  # letters that often hang past the bbox
+FONT_WEIGHTS = [500, 800, 900]
+TAIL_LETTERS = set("fgjkpqy")
 
 
 # === FONT HELPERS ===
@@ -54,12 +46,11 @@ def _measure_word_width(word: str, font_name: str, scale: float) -> float:
         bbox = font.getbbox(word)
         width = bbox[2] - bbox[0]
 
-    # Apply safe margins
     font_pad_factor = 0.08 if "Montserrat" in font_name else 0.15
     tail_pad = 20 if word and word[-1].lower() in TAIL_LETTERS else 0
-
-    width_corrected = (width * (1 + font_pad_factor) + WIDTH_PADDING_PX + tail_pad) * 1.25
+    width_corrected = (width * (1 + font_pad_factor) + WIDTH_PADDING_PX + tail_pad) * WIDTH_MULTIPLIER
     return width_corrected
+
 
 # === RANDOM HELPERS ===
 
@@ -67,7 +58,24 @@ def _rand_weight():
     return random.choice(FONT_WEIGHTS)
 
 def _rand_scale(n_words: int) -> float:
-    base = random.uniform(SCALE_MIN, SCALE_MAX)
+    """Return a random scale, biased toward the extremes."""
+    # Sample from uniform(0,1)
+    r = random.random()
+
+    # Shape parameter: >1 => bias toward edges, =1 => uniform
+    shape = 2.2  # tweak: 1.8–3.0 gives nice contrast
+
+    # Map r to an edge-biased curve
+    # (pulls values toward 0 or 1)
+    if r < 0.5:
+        r = (2 * r) ** shape / 2
+    else:
+        r = 1 - ((2 * (1 - r)) ** shape) / 2
+
+    # Map to scale range
+    base = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * r
+
+    # Keep global scale reduction for many words
     adjust = 1.0 - (n_words / 24.0)
     return round(base * adjust, 2)
 
@@ -76,28 +84,32 @@ def _rand_font():
 
 
 # === MAIN LAYOUT GENERATOR ===
-
 def generate_layout(words: List[str], play_res_x: int, play_res_y: int) -> List[Dict]:
     """
     Generate kinetic typography layout for a list of words.
-    Spacing is now resolution-aware and overlap-safe.
+    Resolution-aware, overlap-safe, and horizontally spread out.
     """
     n_words = len(words)
     if n_words < 1:
         return []
 
     n_words = min(n_words, 12)
-    anchor = random.choice(ANCHOR_CHOICES)
-    anchor_shift = {"left": -0.25, "center": 0.0, "right": 0.25}[anchor]
-    layout = []
 
+    # Slightly favor left/right anchors (less center bias)
+    anchor = random.choices(ANCHOR_CHOICES, weights=[0.4, 0.2, 0.4])[0]
+    base_anchor_shift = {"left": -0.25, "center": 0.0, "right": 0.25}[anchor]
+
+    # Push clusters farther out
+    CLUSTER_PUSH_FACTOR = 0.8
+    anchor_shift = base_anchor_shift * (1.0 + CLUSTER_PUSH_FACTOR)
+
+    layout = []
     y_cursor = -(n_words - 1) * (BASE_VERTICAL_STEP / 2)
     pair_prob = min(DOUBLE_WORD_LINE_BASE + ((n_words - 6) / 20.0), 0.85)
 
-    # --- NEW: accumulate horizontal offset to avoid overlap ---
     x_offset_accum = 0.0
-
     i = 0
+
     while i < n_words:
         avg_sep = BASE_VERTICAL_STEP * 1.4
 
@@ -108,14 +120,29 @@ def generate_layout(words: List[str], play_res_x: int, play_res_y: int) -> List[
 
             left_width_px = _measure_word_width(left_text, left_font, shared_scale)
             right_width_px = _measure_word_width(right_text, right_font, shared_scale)
-            inter_padding_px = 40 if "Petit" in right_font else 25
+            inter_padding_px = 30
 
+            # Total span and half-span in normalized coordinates
             total_span_px = left_width_px + inter_padding_px + right_width_px
-            offset_norm = total_span_px / play_res_x
+            half_span_norm = (total_span_px / play_res_x) / 2.0
 
-            # center-based placement relative to accumulated offset
-            x_left_center = anchor_shift + x_offset_accum - (offset_norm / 2.0) + (left_width_px / (2 * play_res_x))
-            x_right_center = anchor_shift + x_offset_accum + (offset_norm / 2.0) - (right_width_px / (2 * play_res_x))
+            # Spread cluster out horizontally (anchor already pushed)
+            x_left_center  = anchor_shift - half_span_norm + (left_width_px / (2 * play_res_x))
+            x_right_center = anchor_shift + half_span_norm - (right_width_px / (2 * play_res_x))
+
+            # Add slight jitter (subtle organic feel)
+            if random.random() < 0.4:
+                jitter = random.uniform(-0.02, 0.02)
+                x_left_center += jitter
+                x_right_center += jitter
+
+            # Clamp to keep words visible (safety buffer)
+            margin_norm = 0.05  # 5% of screen width safe zone
+            min_x = -1.0 + margin_norm
+            max_x = 1.0 - margin_norm
+
+            x_left_center = max(min_x, min(max_x, x_left_center))
+            x_right_center = max(min_x, min(max_x, x_right_center))
 
             layout.append({
                 "text": left_text,
@@ -136,23 +163,37 @@ def generate_layout(words: List[str], play_res_x: int, play_res_y: int) -> List[
                 "split_mode": None,
             })
 
-            # advance accumulated offset (safe spacing)
-            x_offset_accum += offset_norm + 0.05
             i += 2
+
         else:
+            # Single word line
             single_scale = _rand_scale(n_words)
+            rel_x = anchor_shift + x_offset_accum + random.uniform(-0.05, 0.05)
+
+            # Clamp single-word position
+            margin_norm = 0.05
+            rel_x = max(-1.0 + margin_norm, min(1.0 - margin_norm, rel_x))
+
             layout.append({
                 "text": words[i],
-                "x": round(anchor_shift + x_offset_accum + random.uniform(-0.03, 0.03), 3),
+                "x": round(rel_x, 3),
                 "y": round(y_cursor, 3),
                 "font": _rand_font(),
                 "scale": single_scale,
                 "weight": _rand_weight(),
                 "split_mode": None,
             })
-            x_offset_accum += 0.1  # small nudge between single words
+
+            x_offset_accum += 0.1
             i += 1
 
         y_cursor += avg_sep
+
+    VERTICAL_PUSH_BASE = 0.10
+    VERTICAL_PUSH_MAX  = 0.15
+    vertical_push = VERTICAL_PUSH_BASE + (VERTICAL_PUSH_MAX - VERTICAL_PUSH_BASE) * (n_words / 12.0)
+
+    for item in layout:
+        item["y"] = round(item["y"] - vertical_push, 3)
 
     return layout
