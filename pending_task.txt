@@ -1,0 +1,14 @@
+
+- add o4 mini, for cutting off the clip at semantically meaninful cut offs (eg end of motivational sentence)
+- experiment updating raleway to be monsteratt but with less widthcaptions.ass
+- super small text animations such as pop
+
+
+- do this last !!
+- ideal 
+    - add o4 mini, for identifying semantically motivational chunks of text based on specific criteria
+        - then calculate length then based on length preset wordcloud config
+    - we can fully emulate capcut settings i.e. sentence driven captions
+    - worst case just settle for the existing config + focussed words
+
+- update generate to take in dynami cinptus and have a wrapper script which calls
