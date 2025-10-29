@@ -4,6 +4,7 @@ dist
 logs/
 tmp/
 generated/prisma
+__pycache__
 
 # Environment
 .env

@@ -5,7 +5,7 @@
 Pipeline v3.1:
 1) Extract audio from main MP4 -> WAV
 2) Transcribe with stable_whisper -> TSV
-3) Build word-by-word ASS (Montserrat, \an5 center) with:
+3) Build group-based karaoke ASS (Montserrat, \an5 center) with:
    - per-font normalized stroke/shadow controls (0–100 -> ~0–4)
    - adjustable font weight (100–900)
    - trailing punctuation cleanup for captions
@@ -24,13 +24,21 @@ import re
 import shlex
 import subprocess
 from typing import Tuple, List, Optional
+import json
+
+from tsv_grouping import group_words_by_punctuation
+from openai import OpenAI
+try:
+    from dotenv import load_dotenv  # optional
+except Exception:
+    load_dotenv = None
 
 # -----------------------------
 # ====== GLOBAL CONSTANTS =====
 # -----------------------------
 
 # --- Paths (stubs; all relative to project root) ---
-INPUT_MP4              = "You_re going to go through this pain.mp4"
+INPUT_MP4              = "Commit, put your heart into it.mp4"
 OUTRO_MP4              = "outro.mp4"
 BACKGROUND_AUDIO       = "jhené aiko - stay ready (instrumental).mp3"
 WORK_AUDIO_WAV         = "work_audio.wav"
@@ -51,7 +59,7 @@ CANVAS_H               = 1920
 STABLE_WHISPER_MODEL   = "base"
 
 # --- Caption styling (ASS) ---
-CAPTION_FONT_SIZE      = 56
+CAPTION_FONT_SIZE      = 30
 CAPTION_PRIMARY_COLOR  = "&H00FFFFFF"
 CAPTION_SECONDARY_COLOR= "&H00000000"
 CAPTION_OUTLINE_COLOR  = "&H00000000"
@@ -238,9 +246,9 @@ def extend_sentence_ends(words: List[Tuple[float, float, str]], extra: float = 0
 # -----------------------------
 # ====== ASS GENERATION =======
 # -----------------------------
-
-def write_ass_word_by_word(
-    words: List[Tuple[float, float, str]],
+def write_ass_groups_karaoke(
+    groups: List[List[Tuple[float, float, str]]],
+    motivational: List[bool],
     ass_path: str,
     play_res_x: int,
     play_res_y: int,
@@ -252,14 +260,24 @@ def write_ass_word_by_word(
     footer_outline = normalize_0_100(FOOTER_STROKE, MONTSERRAT_MAX_STROKE)
     footer_shadow  = normalize_0_100(FOOTER_SHADOW, MONTSERRAT_MAX_SHADOW)
 
+    # Styles: normal and larger for motivational
+    size_norm = CAPTION_FONT_SIZE
+    size_big  = int(round(CAPTION_FONT_SIZE * 1.25))
+
     style_hdr = (
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding"
     )
-    style_vals = (
-        f"Style: Sub,{CAPTION_FONT_NAME},{CAPTION_FONT_SIZE},{CAPTION_PRIMARY_COLOR},"
+    sub_style = (
+        f"Style: Sub,{CAPTION_FONT_NAME},{size_norm},{CAPTION_PRIMARY_COLOR},"
+        f"{CAPTION_SECONDARY_COLOR},{CAPTION_OUTLINE_COLOR},{CAPTION_BACK_COLOR},"
+        f"{bold_flag},0,0,0,100,100,0,0,1,{outline_width:.2f},{shadow_depth:.2f},"
+        f"5,{MARGIN_L},{MARGIN_R},{MARGIN_V_FALLBACK},0"
+    )
+    sub_big_style = (
+        f"Style: SubBig,{CAPTION_FONT_NAME},{size_big},{CAPTION_PRIMARY_COLOR},"
         f"{CAPTION_SECONDARY_COLOR},{CAPTION_OUTLINE_COLOR},{CAPTION_BACK_COLOR},"
         f"{bold_flag},0,0,0,100,100,0,0,1,{outline_width:.2f},{shadow_depth:.2f},"
         f"5,{MARGIN_L},{MARGIN_R},{MARGIN_V_FALLBACK},0"
@@ -271,6 +289,9 @@ def write_ass_word_by_word(
         f"2,{MARGIN_L},{MARGIN_R},{MARGIN_V_FALLBACK},0"
     )
 
+    def is_punct_token(tok: str) -> bool:
+        return re.match(r'^[\.,!?;:]+[\"\')\]”’]*$', tok or '') is not None
+
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("[Script Info]\n")
         f.write("ScriptType: v4.00+\n")
@@ -279,22 +300,100 @@ def write_ass_word_by_word(
         f.write("ScaledBorderAndShadow: yes\n\n")
         f.write("[V4+ Styles]\n")
         f.write(style_hdr + "\n")
-        f.write(style_vals + "\n")
+        f.write(sub_style + "\n")
+        f.write(sub_big_style + "\n")
         f.write(footer_style_vals + "\n\n")
         f.write("[Events]\n")
         f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
-        for s, e, raw in words:
-            if e <= s:
-                e = s + 0.01
-            txt = clean_trailing_punct(raw).strip()
-            if not txt:
+        # Render per group: if motivational -> kinetic layout; else -> center karaoke line
+        from kinetic_presets import generate_layout
+        for idx, grp in enumerate(groups):
+            if not grp:
                 continue
-            start = srt_time_from_seconds(s)
-            end   = srt_time_from_seconds(e)
-            f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{ass_escape(txt)}\n")
 
-        # Footer event rendered by libass for consistent thickness
+            is_motiv = (idx < len(motivational) and motivational[idx])
+
+            if is_motiv:
+                # Merge punctuation tokens into previous word to align with presets
+                merged: List[Tuple[float, float, str]] = []
+                for s, e, t in grp:
+                    tok = (t or "").strip()
+                    if re.fullmatch(r"[\.,!?;:]+", tok) and merged:
+                        ps, pe, pt = merged[-1]
+                        merged[-1] = (ps, max(pe, e), pt + tok)
+                    else:
+                        merged.append((s, e, tok))
+
+                if not merged:
+                    continue
+
+                g_start = merged[0][0]
+                g_end   = merged[-1][1]
+                if g_end <= g_start:
+                    g_end = g_start + 0.01
+
+                layout_list = generate_layout([tok for (_s, _e, tok) in merged])
+                group_scale = 1.25
+
+                for wi, (s, _e, tok) in enumerate(merged):
+                    layout = layout_list[min(wi, len(layout_list)-1)]
+                    rel_x = float(layout.get("x", 0.0))
+                    rel_y = float(layout.get("y", 0.0))
+                    font  = str(layout.get("font", CAPTION_FONT_NAME))
+                    weight = int(layout.get("weight", MONTSERRAT_WEIGHT))
+                    split_mode = str(layout.get("split_mode", "")).lower()
+                    scale = float(layout.get("scale", 1.0)) * group_scale
+
+                    # --- base positioning (center-based layout) ---
+                    cx = play_res_x / 2.0 + rel_x * (play_res_x / 2.0)
+                    cy = play_res_y / 2.0 + rel_y * (play_res_y / 2.0)
+                    fs = max(6, int(round(CAPTION_FONT_SIZE * scale)))
+                    bflag = 1 if weight >= 600 else 0
+                    bord = outline_width * (0.5 if split_mode == "half_outline" else 1.0)
+                    shad = shadow_depth
+
+                    from PIL import ImageFont
+                    from kinetic_presets import _measure_word_width  # re-use accurate width logic
+                    width_px = _measure_word_width(tok, font, scale)
+                    # Convert pixel width to normalized coordinate space
+                    width_norm = (width_px / play_res_x) * 0.5  # half width in normalized space
+                    # Adjust center offset based on side (right vs left of screen center)
+                    if rel_x >= 0:
+                        cx += width_norm * 3  # push right-hand words further right
+                    else:
+                        cx -= width_norm * 3  # pull left-hand words slightly left
+
+                    start = srt_time_from_seconds(s)
+                    end   = srt_time_from_seconds(g_end)
+                    text = (
+                        f"{{\\an5\\pos({cx:.1f},{cy:.1f})\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}\\bord{bord:.2f}\\shad{shad:.2f}}}"
+                        f"{ass_escape(tok)}"
+                    )
+                    f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{text}\n")
+            else:
+                # Centered karaoke-style: one Dialogue per group with per-token alpha-in
+                g_start = grp[0][0]
+                g_end   = grp[-1][1]
+                if g_end <= g_start:
+                    g_end = g_start + 0.01
+
+                segments: List[str] = []
+                for (s, _e, t) in grp:
+                    rel_ms = max(0, int(round((s - g_start) * 1000)))
+                    seg = f"{{\\alpha&HFF&\\t({rel_ms},{rel_ms+1},\\alpha&H00&)}}" + ass_escape(t)
+                    if segments:
+                        segments.append(" " + seg)
+                    else:
+                        segments.append(seg)
+
+                line_text = "".join(segments)
+                line_text = re.sub(r"\s+([,\.\!\?;:])", r"\1", line_text)
+                start = srt_time_from_seconds(g_start)
+                end   = srt_time_from_seconds(g_end)
+                f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{line_text}\n")
+
+        # Footer event
         if footer_pos_y is not None and FOOTER_TEXT:
             cx = play_res_x / 2.0
             start = srt_time_from_seconds(0.0)
@@ -393,15 +492,28 @@ def main():
     extract_audio(INPUT_MP4, WORK_AUDIO_WAV)
     transcribe_to_tsv(WORK_AUDIO_WAV, TSV_PATH)
 
-    words = read_tsv(TSV_PATH)
-    # Extend sentence-ending words slightly to bridge small inter-sentence gaps
-    words = extend_sentence_ends(words, 0.600)
-    if not words:
-        raise RuntimeError("No words found in TSV.")
+    # Group words and classify motivational lines via OpenAI
+    groups, group_strings = group_words_by_punctuation(TSV_PATH)
+    if load_dotenv is not None:
+        load_dotenv()
+    client = OpenAI()
+    prompt = (
+        "You will receive a JSON array named group_strings. "
+        "For each element, return true if the text is motivational (inspiring, encouraging, "
+        "promoting positive action or mindset), otherwise false. "
+        "Output only a JSON array of booleans with the same length. No extra text.\n\n"
+        f"group_strings = {json.dumps(group_strings, ensure_ascii=False)}"
+    )
+    response = client.responses.create(
+        model="gpt-5",
+        input=prompt,
+    )
+    motivational_flags = json.loads(response.output_text)
+
     # Place footer just above visible bottom of the scaled video area
     visible_bottom_y = pad_y + sh
     footer_y = visible_bottom_y - FOOTER_PADDING_ABOVE_VISIBLE_BOTTOM
-    write_ass_word_by_word(words, ASS_PATH, CANVAS_W, CANVAS_H, footer_pos_y=footer_y)
+    write_ass_groups_karaoke(groups, motivational_flags, ASS_PATH, CANVAS_W, CANVAS_H, footer_pos_y=footer_y)
 
     build_main_with_subs_footer_reveal(INPUT_MP4, ASS_PATH, MAIN_RENDER_MP4, sw, sh, pad_x, pad_y)
 
