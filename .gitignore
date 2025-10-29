@@ -1,6 +1,16 @@
+# Node & build artifacts
 node_modules
-/generated/prisma
-.env
 dist
 logs/
 tmp/
+generated/prisma
+
+# Environment
+.env
+
+# Media and generated assets
+*.mp3
+*.wav
+*.mp4
+*.ass
+*.tsv

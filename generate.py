@@ -12,7 +12,7 @@ Pipeline v3.1:
 4) Render MAIN to 1080x1920 with:
    - scaled & centered video,
    - burned ASS,
-   - footer (Raleway) with adjustable weight
+   - footer (Montserrat)
    - top-layer reveal bars using stubbed timing
 5) Concat MAIN_RENDER + OUTRO (normalize SAR/DAR/resolution)
 6) Background audio plays entire (main+outro) duration
@@ -20,18 +20,17 @@ Pipeline v3.1:
 """
 
 import csv
-import os
 import re
 import shlex
 import subprocess
-from typing import Tuple, List
+from typing import Tuple, List, Optional
 
 # -----------------------------
 # ====== GLOBAL CONSTANTS =====
 # -----------------------------
 
 # --- Paths (stubs; all relative to project root) ---
-INPUT_MP4              = "Commit, put your heart into it.mp4"
+INPUT_MP4              = "You_re going to go through this pain.mp4"
 OUTRO_MP4              = "outro.mp4"
 BACKGROUND_AUDIO       = "jhené aiko - stay ready (instrumental).mp3"
 WORK_AUDIO_WAV         = "work_audio.wav"
@@ -43,7 +42,6 @@ FINAL_OUTPUT_MP4       = "final_output.mp4"
 # --- Fonts ---
 CAPTION_FONT_NAME      = "Montserrat"
 CAPTION_FONT_TTF       = "Montserrat-VariableFont_wght.ttf"
-FOOTER_FONT_TTF        = "Raleway-VariableFont_wght.ttf"
 
 # --- Canvas (vertical) ---
 CANVAS_W               = 1080
@@ -64,7 +62,7 @@ MARGIN_V_FALLBACK      = 80
 
 # --- Footer text ---
 FOOTER_TEXT            = "MINDSET MOTIVATIONS OFF @ 2025"
-FOOTER_FONT_SIZE       = 30
+FOOTER_FONT_SIZE       = 20
 FOOTER_PADDING_ABOVE_VISIBLE_BOTTOM = 5  # px
 
 # --- Background audio mix ---
@@ -84,17 +82,14 @@ REVEAL_DURATION        = 3.0
 # --- Per-font stylings (0–100 normalized to ~0–4 internally) ---
 MONTSERRAT_SHADOW      = 50
 MONTSERRAT_STROKE      = 20
-RALEWAY_SHADOW         = 5
-RALEWAY_STROKE         = 5
+FOOTER_SHADOW          = 10
+FOOTER_STROKE          = 5
 
 MONTSERRAT_MAX_SHADOW  = 4.0
 MONTSERRAT_MAX_STROKE  = 4.0
-RALEWAY_MAX_SHADOW     = 4.0
-RALEWAY_MAX_STROKE     = 4.0
 
 # --- Font thickness (weight: 100–900) ---
-MONTSERRAT_WEIGHT      = 800   # Medium
-RALEWAY_WEIGHT         = 800   # Medium
+MONTSERRAT_WEIGHT      = 800   # Captions weight
 
 # --- Video grading (0–100 controls) ---
 # Amount of grayscale to apply (0=no change, 100=full grayscale)
@@ -244,10 +239,18 @@ def extend_sentence_ends(words: List[Tuple[float, float, str]], extra: float = 0
 # ====== ASS GENERATION =======
 # -----------------------------
 
-def write_ass_word_by_word(words: List[Tuple[float, float, str]], ass_path: str, play_res_x: int, play_res_y: int) -> None:
+def write_ass_word_by_word(
+    words: List[Tuple[float, float, str]],
+    ass_path: str,
+    play_res_x: int,
+    play_res_y: int,
+    footer_pos_y: Optional[float] = None,
+) -> None:
     outline_width = normalize_0_100(MONTSERRAT_STROKE, MONTSERRAT_MAX_STROKE)
     shadow_depth  = normalize_0_100(MONTSERRAT_SHADOW, MONTSERRAT_MAX_SHADOW)
     bold_flag = -1 if MONTSERRAT_WEIGHT >= 600 else 0
+    footer_outline = normalize_0_100(FOOTER_STROKE, MONTSERRAT_MAX_STROKE)
+    footer_shadow  = normalize_0_100(FOOTER_SHADOW, MONTSERRAT_MAX_SHADOW)
 
     style_hdr = (
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
@@ -261,6 +264,12 @@ def write_ass_word_by_word(words: List[Tuple[float, float, str]], ass_path: str,
         f"{bold_flag},0,0,0,100,100,0,0,1,{outline_width:.2f},{shadow_depth:.2f},"
         f"5,{MARGIN_L},{MARGIN_R},{MARGIN_V_FALLBACK},0"
     )
+    footer_style_vals = (
+        f"Style: Footer,{CAPTION_FONT_NAME},{FOOTER_FONT_SIZE},{CAPTION_PRIMARY_COLOR},"
+        f"{CAPTION_SECONDARY_COLOR},{CAPTION_OUTLINE_COLOR},{CAPTION_BACK_COLOR},"
+        f"{bold_flag},0,0,0,100,100,0,0,1,{footer_outline:.2f},{footer_shadow:.2f},"
+        f"2,{MARGIN_L},{MARGIN_R},{MARGIN_V_FALLBACK},0"
+    )
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("[Script Info]\n")
@@ -270,7 +279,8 @@ def write_ass_word_by_word(words: List[Tuple[float, float, str]], ass_path: str,
         f.write("ScaledBorderAndShadow: yes\n\n")
         f.write("[V4+ Styles]\n")
         f.write(style_hdr + "\n")
-        f.write(style_vals + "\n\n")
+        f.write(style_vals + "\n")
+        f.write(footer_style_vals + "\n\n")
         f.write("[Events]\n")
         f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
@@ -284,6 +294,14 @@ def write_ass_word_by_word(words: List[Tuple[float, float, str]], ass_path: str,
             end   = srt_time_from_seconds(e)
             f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{ass_escape(txt)}\n")
 
+        # Footer event rendered by libass for consistent thickness
+        if footer_pos_y is not None and FOOTER_TEXT:
+            cx = play_res_x / 2.0
+            start = srt_time_from_seconds(0.0)
+            end   = srt_time_from_seconds(24 * 3600.0)
+            footer_payload = f"{{\\an2\\pos({cx:.1f},{footer_pos_y:.1f})}}{ass_escape(FOOTER_TEXT)}"
+            f.write(f"Dialogue: 0,{start},{end},Footer,,0000,0000,0000,,{footer_payload}\n")
+
 # -----------------------------
 # ====== MAIN RENDER BUILD ====
 # -----------------------------
@@ -291,34 +309,9 @@ def write_ass_word_by_word(words: List[Tuple[float, float, str]], ass_path: str,
 def build_main_with_subs_footer_reveal(input_mp4: str, ass_path: str, output_mp4: str,
                                        scaled_w: int, scaled_h: int, pad_x: int, pad_y: int) -> None:
     """
-    Build the main render with subs + footer text.
-    Uses font weight fallback (variable fontweight if supported, otherwise bold TTF switch).
+    Build the main render with subs + footer text (both using Montserrat).
     """
-    visible_bottom_y = pad_y + scaled_h
-    footer_borderw = normalize_0_100(RALEWAY_STROKE, RALEWAY_MAX_STROKE)
-    footer_shadow  = normalize_0_100(RALEWAY_SHADOW, RALEWAY_MAX_SHADOW)
-
-    # --- Determine font path and weight behavior ---
-    # Windows builds don't support :fontweight= in drawtext.
-    # We simulate by switching to a bold TTF if available.
-    footer_font = FOOTER_FONT_TTF
-    footer_weight = RALEWAY_WEIGHT
-
-    # Try to use bold font if weight >= 600 and alternate file exists
-    bold_variant = "Raleway-Bold.ttf"
-    if footer_weight >= 600 and os.path.exists(bold_variant):
-        footer_font = bold_variant
-
-    # Build drawtext filter (no fontweight=, so it’s portable)
-    drawtext = (
-        f"drawtext=fontfile='{footer_font}':"
-        f"text='{FOOTER_TEXT}':"
-        f"x=(w-text_w)/2:"
-        f"y={visible_bottom_y - FOOTER_PADDING_ABOVE_VISIBLE_BOTTOM}-text_h-{max(footer_borderw, footer_shadow):.2f}:"
-        f"fontsize={FOOTER_FONT_SIZE}:fontcolor=white:"
-        f"bordercolor=black:borderw={footer_borderw:.2f}:"
-        f"shadowcolor=black:shadowx={footer_shadow:.2f}:shadowy={footer_shadow:.2f}"
-    )
+    # Footer rendered via ASS; no drawtext layer
 
     # Bars for top/bottom reveal
     bars_dur = max(0.1, REVEAL_START + REVEAL_DURATION + 0.25)
@@ -339,8 +332,7 @@ def build_main_with_subs_footer_reveal(input_mp4: str, ass_path: str, output_mp4
     base = (
         f"[0:v]{pre_fx}scale={scaled_w}:{scaled_h},"
         f"pad={CANVAS_W}:{CANVAS_H}:{pad_x}:{pad_y}:color=black,"
-        f"subtitles='{ass_path}':fontsdir='.',"
-        f"{drawtext}[base]"
+        f"subtitles='{ass_path}':fontsdir='.'[base]"
     )
 
     # Overlay reveal animation
@@ -406,7 +398,10 @@ def main():
     words = extend_sentence_ends(words, 0.600)
     if not words:
         raise RuntimeError("No words found in TSV.")
-    write_ass_word_by_word(words, ASS_PATH, CANVAS_W, CANVAS_H)
+    # Place footer just above visible bottom of the scaled video area
+    visible_bottom_y = pad_y + sh
+    footer_y = visible_bottom_y - FOOTER_PADDING_ABOVE_VISIBLE_BOTTOM
+    write_ass_word_by_word(words, ASS_PATH, CANVAS_W, CANVAS_H, footer_pos_y=footer_y)
 
     build_main_with_subs_footer_reveal(INPUT_MP4, ASS_PATH, MAIN_RENDER_MP4, sw, sh, pad_x, pad_y)
 
