@@ -82,7 +82,9 @@ def main() -> None:
         aud = random.choice(audios)
 
         # Derive a safe output file name from the pair and ensure uniqueness
-        out_name = generate.safe_filename_from_pair(vid, aud)
+        # Choose the audio used for naming: special audio path if enabled, else the random pick
+        name_audio = args.special_audio_path if args.special_audio and args.special_audio_path else aud
+        out_name = generate.safe_filename_from_pair(vid, name_audio)
         out_path = generate.ensure_unique_output_path(args.outputs_dir, out_name)
 
         # Override generate.py globals for this run
@@ -106,7 +108,8 @@ def main() -> None:
         generate.MAIN_RENDER_MP4 = os.path.join("main_render.mp4")
         generate.FINAL_OUTPUT_MP4 = out_path
 
-        print(f"\n=== [{i+1}/{args.count}] Video: {vid} | Audio: {aud} ===")
+        shown_audio = name_audio
+        print(f"\n=== [{i+1}/{args.count}] Video: {vid} | Audio: {shown_audio} ===")
         print(f"Output -> {out_path}")
         generate.main()
 

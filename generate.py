@@ -24,7 +24,7 @@ import os
 import re
 import shlex
 import subprocess
-from typing import Tuple, List, Optional
+from typing import Tuple, List, Optional, Dict
 import random
 import json
 
@@ -42,7 +42,7 @@ except Exception:
 # --- Paths (stubs; all relative to project root) ---
 INPUT_MP4              = "videos\\2 options fail until success david goggins.mp4"
 OUTRO_MP4              = "outro.mp4"
-BACKGROUND_AUDIO       = "jhené aiko - stay ready (instrumental).mp3"
+BACKGROUND_AUDIO       = "audios\\jhené aiko - stay ready (instrumental).mp3"
 WORK_AUDIO_WAV         = "work_audio.wav"
 TSV_PATH               = "captions.tsv"
 ASS_PATH               = "captions.ass"
@@ -345,87 +345,125 @@ def _fallback_chunk_indices(n: int, max_chunk: int = 10) -> List[Tuple[int, int]
         start = end
     return idxs
 
-def split_long_groups_via_ai(groups: List[List[Tuple[float, float, str]]], group_strings: List[str]) -> Tuple[List[List[Tuple[float, float, str]]], List[str]]:
-    """Split any group with more than 10 words into subgroups via OpenAI, with a safe fallback.
-
-    Returns updated (groups, group_strings) with long groups replaced by their subgroups.
+def split_long_groups_via_ai(
+    groups: List[List[Tuple[float, float, str]]],
+    group_strings: List[str],
+) -> Tuple[List[List[Tuple[float, float, str]]], List[str]]:
     """
-    # Build payload for groups needing split
-    tasks = []
-    for idx, grp in enumerate(groups):
-        if len(grp) > MAX_WORDS_PER_GROUP:
-            tokens = [t for (_s, _e, t) in grp]
-            tasks.append({"index": idx, "tokens": tokens})
+    Split long groups into semantically meaningful subgroups via AI.
+
+    For any group exceeding MAX_WORDS_PER_GROUP tokens, this function calls an
+    AI model to segment the tokens into natural, meaningful subgroups, each
+    containing at most MAX_WORDS_PER_GROUP tokens. The AI is instructed to split
+    based on semantic or syntactic boundaries (e.g., clauses, pauses, topic shifts)
+    rather than strict length. A deterministic fallback is used if AI output is
+    invalid or unavailable.
+
+    Args:
+        groups: List of token groups, where each token is (start_time, end_time, text).
+        group_strings: Precomputed string representations for each group.
+
+    Returns:
+        A tuple (new_groups, new_group_strings) where:
+            - new_groups: flattened list of all resulting subgroups.
+            - new_group_strings: natural string representation for each new subgroup.
+    """
+    def _fallback_chunk_indices(n_tokens: int, max_chunk: int) -> List[Tuple[int, int]]:
+        """Fallback: evenly chunk by max_chunk size."""
+        return [(i, min(i + max_chunk - 1, n_tokens - 1)) for i in range(0, n_tokens, max_chunk)]
+
+    def _join_tokens_natural(tokens: List[str]) -> str:
+        """Join tokens into a natural string (simple spacing heuristic)."""
+        out = ""
+        for t in tokens:
+            if t in {".", ",", "!", "?", ":", ";"}:
+                out += t
+            elif out.endswith(("(", "“", "‘", "-")):
+                out += t
+            else:
+                out += (" " if out else "") + t
+        return out.strip()
+
+    # Identify which groups need splitting
+    tasks = [
+        {"index": i, "tokens": [t for _, _, t in grp]}
+        for i, grp in enumerate(groups)
+        if len(grp) > MAX_WORDS_PER_GROUP
+    ]
 
     if not tasks:
         return groups, group_strings
 
-    # Attempt OpenAI-assisted segmentation, else fallback to deterministic chunks
-    ai_results: dict[int, List[Tuple[int, int]]] = {}
+    ai_results: Dict[int, List[Tuple[int, int]]] = {}
+
     try:
-        if load_dotenv is not None:
-            load_dotenv()
+        load_dotenv()
         client = OpenAI()
+
         prompt = (
-            "You will receive a JSON array named tasks. Each task has: index, tokens.\n"
-            "For each task, split the tokens into ordered, contiguous subgroups.\n"
-            "Rules: subgroups must cover all tokens in order, no overlaps, no omissions;\n"
-            "prefer natural phrase boundaries; each subgroup should be 6-10 tokens if possible,\n"
-            "and must be at most 10 tokens.\n"
-            "Return ONLY valid JSON of the form {\"results\":[{\"index\":int,\"ranges\":[[start,end],...]}...]},\n"
-            "using 0-based inclusive indices. No extra commentary.\n\n"
+            "You are an expert linguistic segmenter.\n"
+            "Given a list of tokenized sequences, split each sequence into smaller, meaningful segments.\n"
+            f"Each segment must have at most {MAX_WORDS_PER_GROUP} tokens.\n"
+            "You must split based on meaning, phrasing, or pauses, not just word count.\n"
+            "Preserve token order and ensure complete, non-overlapping coverage.\n\n"
+            "Return valid JSON only, with this schema:\n"
+            '{"results":[{"index":int,"ranges":[[start,end],...]}...]}\n\n'
             f"tasks = {json.dumps(tasks, ensure_ascii=False)}"
         )
-        resp = client.responses.create(model="gpt-5", input=prompt)
-        data = json.loads(resp.output_text)
+
+        response = client.responses.create(
+            model="gpt-4o",
+            input=prompt,
+            temperature=0.2
+        )
+        data = json.loads(response.output_text)
+
         for item in data.get("results", []):
-            gi = int(item.get("index"))
+            idx = int(item.get("index"))
             ranges = []
-            for pair in (item.get("ranges") or []):
-                if isinstance(pair, list) and len(pair) == 2:
-                    a, b = int(pair[0]), int(pair[1])
-                    if a <= b:
+            for r in item.get("ranges", []):
+                if isinstance(r, list) and len(r) == 2:
+                    a, b = int(r[0]), int(r[1])
+                    if 0 <= a <= b:
                         ranges.append((a, b))
             if ranges:
-                ai_results[gi] = ranges
-    except Exception:
+                ai_results[idx] = ranges
+
+    except Exception as e:
+        print(f"[WARN] AI segmentation failed, falling back to deterministic split. ({e})")
         ai_results = {}
 
-    # Rebuild groups with replacements
+    # Build final group list
     new_groups: List[List[Tuple[float, float, str]]] = []
     new_group_strings: List[str] = []
+
     for idx, grp in enumerate(groups):
-        if len(grp) <= 10:
+        tokens = [t for _, _, t in grp]
+
+        if len(tokens) <= MAX_WORDS_PER_GROUP:
             new_groups.append(grp)
-            # keep original string if available, else rejoin
             if idx < len(group_strings):
                 new_group_strings.append(group_strings[idx])
             else:
-                new_group_strings.append(_join_tokens_natural([t for (_s, _e, t) in grp]))
+                new_group_strings.append(_join_tokens_natural(tokens))
             continue
 
-        # Long group: use AI ranges or fallback
-        tokens = [t for (_s, _e, t) in grp]
-        ranges = ai_results.get(idx) or _fallback_chunk_indices(len(tokens), max_chunk=10)
+        ranges = ai_results.get(idx) or _fallback_chunk_indices(len(tokens), MAX_WORDS_PER_GROUP)
 
-        # Validate ranges cover all tokens contiguously and in order; else fallback
-        ok = True
-        covered = []
-        last = -1
-        for a, b in ranges:
-            if a != last + 1 or b < a or b >= len(tokens):
-                ok = False
-                break
-            covered.extend(range(a, b + 1))
-            last = b
-        if not ok or len(covered) != len(tokens):
-            ranges = _fallback_chunk_indices(len(tokens), max_chunk=10)
+        # Validate coverage and contiguity
+        covered = [i for a, b in ranges for i in range(a, b + 1)]
+        ok = (
+            len(covered) == len(tokens)
+            and sorted(covered) == list(range(len(tokens)))
+        )
+        if not ok:
+            ranges = _fallback_chunk_indices(len(tokens), MAX_WORDS_PER_GROUP)
 
-        # Slice and append subgroups
+        # Build new subgroups
         for a, b in ranges:
-            sub = grp[a:b+1]
+            sub = grp[a:b + 1]
             new_groups.append(sub)
-            new_group_strings.append(_join_tokens_natural([t for (_s, _e, t) in sub]))
+            new_group_strings.append(_join_tokens_natural([t for _, _, t in sub]))
 
     return new_groups, new_group_strings
 

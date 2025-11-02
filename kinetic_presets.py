@@ -5,7 +5,7 @@ from PIL import ImageFont
 # === CONFIGURATION ===
 FONT_PATHS = {
     "Montserrat": "Montserrat-VariableFont_wght.ttf",
-    "Petit Formal Script": "Lobster-Regular.ttf",
+    "Lobster": "Lobster-Regular.ttf",
 }
 
 SCALE_MIN = 1.8
@@ -17,8 +17,8 @@ SPLIT_MODE_PROB = 0.5
 MULTI_COLUMN_PROB = 0.6
 DOUBLE_WORD_LINE_BASE = 0.7
 
-WIDTH_PADDING_PX = 11
-WIDTH_MULTIPLIER = 2.15
+WIDTH_PADDING_PX = 12
+WIDTH_MULTIPLIER = 2
 ANCHOR_CHOICES = ["left", "center", "right"]
 
 FONT_WEIGHTS = [800, 900]
@@ -79,7 +79,7 @@ def _rand_scale(n_words: int) -> float:
     return _scale_from_ratio(r, n_words)
 
 def _rand_font():
-    return "Petit Formal Script" if random.random() < SCRIPT_FONT_PROB else "Montserrat"
+    return "Lobster" if random.random() < SCRIPT_FONT_PROB else "Montserrat"
 
 
 # === MAIN LAYOUT GENERATOR ===
