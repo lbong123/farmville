@@ -17,3 +17,5 @@
 - normalise audios to a specific max volume
 - small clicking sounds for the clusters (at a set volume)
 - wpm calculations to decide whether somethign is slow enough
+
+- fix how we split words, rn its deterministic

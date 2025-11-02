@@ -1,0 +1,123 @@
+*** Begin Patch
+*** Update File: generate.py
+@@
+-            # --------------------------
+-            # NON-MOTIVATIONAL (unchanged)
+-            # --------------------------
++            # --------------------------
++            # NON-MOTIVATIONAL (karaoke)
++            # --------------------------
+             if not is_motiv:
+                 g_start = grp[0][0]
+                 g_end   = grp[-1][1] + GROUP_HOLD_EXTRA
+                 if next_start is not None:
+                     g_end = min(g_end, max(g_start, next_start - 0.001))
+                 if g_end <= g_start:
+                     g_end = g_start + 0.01
+-
+-                segments: List[str] = []
+-                for (s, _e, t) in grp:
+-                    rel_ms = max(0, int(round((s - g_start) * 1000)))
+-                    seg = f"{\\alpha&HFF&\\t({rel_ms},{rel_ms+1},\\alpha&H00&)}" + ass_escape(t)
+-                    if segments:
+-                        segments.append(" " + seg)
+-                    else:
+-                        segments.append(seg)
+-
+-                line_text = "".join(segments)
+-                line_text = re.sub(r"\s+([,\.\!\?;:])", r"\1", line_text)
+-                start = srt_time_from_seconds(g_start)
+-                end   = srt_time_from_seconds(g_end)
+-                f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{line_text}\n")
+-                continue
++
++                # Build classic ASS karaoke using \\k with per-word timing (centiseconds)
++                parts: List[str] = []
++                prev_end = g_start
++                for (s, e, t) in grp:
++                    try:
++                        s_f = float(s); e_f = float(e)
++                    except Exception:
++                        s_f, e_f = g_start, g_start
++                    # Insert gap as a space with \\k timing if needed
++                    gap_cs = max(0, int(round((s_f - prev_end) * 100)))
++                    if gap_cs > 0:
++                        parts.append(f"{{\\k{gap_cs}}} ")
++                    dur_cs = max(1, int(round((e_f - s_f) * 100)))
++                    parts.append(f"{{\\k{dur_cs}}}{ass_escape(t)} ")
++                    prev_end = max(prev_end, e_f)
++
++                line_text = "".join(parts)
++                # Cleanup spaces before punctuation
++                line_text = re.sub(r"\s+([,\.\!\?;:])", r"\1", line_text)
++                start = srt_time_from_seconds(g_start)
++                end   = srt_time_from_seconds(g_end)
++                f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{line_text}\n")
++                continue
+@@
+-            # --------------------------
+-            # MOTIVATIONAL (new logic)
+-            # --------------------------
++            # --------------------------
++            # MOTIVATIONAL (karaoke + layout)
++            # --------------------------
+@@
+-            # === Dynamic vertical layout ===
++            # === Dynamic vertical layout ===
+             # Start cluster roughly in middle of screen
+             total_height = sum(int(round(MOTIVATION_FONT_SIZE * it["scale"])) * 1.1 for it in layout_lines)
+             y_cursor = (play_res_y / 2.0) - (total_height / 2.0)
+ 
++            # Sequential timing from merged tokens (preserve real word timings)
++            seq_times = [(float(s), float(e), t) for (s, e, t) in merged]
++            t_idx = 0
++            prev_end = g_start
++
+             for line in layout_lines:
+                 scale = line["scale"]
+                 weight = line["weight"]
+                 fonts = line["fonts"]
+                 words = line["texts"]
+                 fs = max(20, int(round(MOTIVATION_FONT_SIZE * scale)))
+                 bflag = 1 if weight >= 600 else 0
+@@
+-                # Build text string for this line
+-                seg_parts = []
+-                rel_ms = 0
+-                for wi, tok in enumerate(words):
+-                    font = fonts[min(wi, len(fonts)-1)]
+-                    seg_parts.append(
+-                        f"{{\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}"
+-                        f"\\alpha&HFF&\\t({rel_ms},{rel_ms+1},\\alpha&H00&)}}{ass_escape(tok)}"
+-                    )
+-                    rel_ms += 120  # small incremental fade offset
+-                    if wi < len(words) - 1:
+-                        seg_parts.append(" ")
++                # Build karaoke string for this line using real timings
++                seg_parts: List[str] = []
++                for wi, tok in enumerate(words):
++                    font = fonts[min(wi, len(fonts)-1)]
++                    if t_idx < len(seq_times):
++                        s_f, e_f, _orig = seq_times[t_idx]
++                    else:
++                        s_f, e_f = prev_end, prev_end
++                    # Gap before this word
++                    gap_cs = max(0, int(round((s_f - prev_end) * 100)))
++                    if gap_cs > 0:
++                        seg_parts.append(f"{{\\k{gap_cs}}} ")
++                    dur_cs = max(1, int(round((e_f - s_f) * 100)))
++                    seg_parts.append(
++                        f"{{\\k{dur_cs}\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}}}{ass_escape(tok)} "
++                    )
++                    prev_end = max(prev_end, e_f)
++                    t_idx += 1
+ 
+                 line_text = "".join(seg_parts)
+                 start = srt_time_from_seconds(g_start)
+                 end   = srt_time_from_seconds(g_end)
+                 f.write(
+-                    f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,"
++                    f"Dialogue: 0,{start},{end},SubBig,,0000,0000,0000,,"
+                     f"{{{align_tag}\\pos({x_pos:.1f},{y_cursor:.1f})}}{line_text}\n"
+                 )
+*** End Patch

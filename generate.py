@@ -63,7 +63,7 @@ MAX_WORDS_PER_GROUP    = 6
 
 # --- Caption styling (ASS) ---
 # Base font size for standard captions (non-motivational)
-CAPTION_FONT_SIZE      = 50
+CAPTION_FONT_SIZE      = 45
 # Base font size for motivational words/groups (is_motiv)
 MOTIVATION_FONT_SIZE   = 30
 CAPTION_PRIMARY_COLOR  = "&H00FFFFFF"
@@ -329,22 +329,6 @@ def ass_escape(s: str) -> str:
 # === LONG GROUP SPLITTING ====
 # -----------------------------
 
-def _join_tokens_natural(tokens: List[str]) -> str:
-    raw = " ".join(t.strip() for t in tokens if t and t.strip())
-    # Remove a single space before common punctuation
-    raw = re.sub(r"\s+([\.,!?;:\)\]\}\"])", r"\1", raw)
-    return raw.strip()
-
-def _fallback_chunk_indices(n: int, max_chunk: int = 10) -> List[Tuple[int, int]]:
-    """Split n items into contiguous chunks where each chunk has size <= max_chunk."""
-    idxs: List[Tuple[int, int]] = []
-    start = 0
-    while start < n:
-        end = min(n, start + max_chunk)
-        idxs.append((start, end - 1))
-        start = end
-    return idxs
-
 def split_long_groups_via_ai(
     groups: List[List[Tuple[float, float, str]]],
     group_strings: List[str],
@@ -470,6 +454,9 @@ def split_long_groups_via_ai(
 # -----------------------------
 # ====== ASS GENERATION =======
 # -----------------------------
+import re, random
+from typing import List, Tuple, Optional
+
 def write_ass_groups_karaoke(
     groups: List[List[Tuple[float, float, str]]],
     motivational: List[bool],
@@ -512,9 +499,6 @@ def write_ass_groups_karaoke(
         f"2,{MARGIN_L},{MARGIN_R},{MARGIN_V_FALLBACK},0"
     )
 
-    def is_punct_token(tok: str) -> bool:
-        return re.match(r'^[\.,!?;:]+[\"\')\]”’]*$', tok or '') is not None
-
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("[Script Info]\n")
         f.write("ScriptType: v4.00+\n")
@@ -529,7 +513,7 @@ def write_ass_groups_karaoke(
         f.write("[Events]\n")
         f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 
-        from kinetic_presets import generate_layout, _measure_word_width
+        from kinetic_presets import generate_layout
 
         for idx, grp in enumerate(groups):
             if not grp:
@@ -537,7 +521,7 @@ def write_ass_groups_karaoke(
 
             is_motiv = (idx < len(motivational) and motivational[idx])
 
-            # Determine the next group's earliest start to prevent overlap
+            # Determine next group start
             next_start: Optional[float] = None
             if idx + 1 < len(groups) and groups[idx + 1]:
                 try:
@@ -545,60 +529,12 @@ def write_ass_groups_karaoke(
                 except Exception:
                     next_start = None
 
-            if is_motiv:
-                # Merge punctuation tokens into previous word
-                merged: List[Tuple[float, float, str]] = []
-                for s, e, t in grp:
-                    tok = (t or "").strip()
-                    if re.fullmatch(r"[\.,!?;:]+", tok) and merged:
-                        ps, pe, pt = merged[-1]
-                        merged[-1] = (ps, max(pe, e), pt + tok)
-                    else:
-                        merged.append((s, e, tok))
-                if not merged:
-                    continue
-
-                g_start = merged[0][0]
-                g_end   = merged[-1][1] + GROUP_HOLD_EXTRA
-                # Cap end so it doesn't overlap the next group
-                if next_start is not None:
-                    g_end = min(g_end, max(g_start, next_start - 0.001))
-                if g_end <= g_start:
-                    g_end = g_start + 0.01
-
-                layout_list = generate_layout([tok for (_s, _e, tok) in merged], play_res_x, play_res_y)
-                group_scale = 1.25
-
-                for wi, (s, _e, tok) in enumerate(merged):
-                    layout = layout_list[min(wi, len(layout_list)-1)]
-                    rel_x = float(layout.get("x", 0.0))
-                    rel_y = float(layout.get("y", 0.0))
-                    font  = str(layout.get("font", CAPTION_FONT_NAME))
-                    weight = int(layout.get("weight", MONTSERRAT_WEIGHT))
-                    split_mode = str(layout.get("split_mode", "")).lower()
-                    scale = float(layout.get("scale", 1.0)) * group_scale
-
-                    cx = play_res_x / 2.0 + rel_x * (play_res_x / 2.0)
-                    cy = play_res_y / 2.0 + rel_y * (play_res_y / 2.0)
-                    # Motivational text uses its own base size
-                    fs = max(6, int(round(MOTIVATION_FONT_SIZE * scale)))
-                    bflag = 1 if weight >= 600 else 0
-                    bord = outline_width * (0.5 if split_mode == "half_outline" else 1.0)
-                    shad = shadow_depth
-
-                    start = srt_time_from_seconds(s)
-                    end   = srt_time_from_seconds(g_end)
-                    text = (
-                        f"{{\\an5\\pos({cx:.1f},{cy:.1f})\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}\\bord{bord:.2f}\\shad{shad:.2f}}}"
-                        f"{ass_escape(tok)}"
-                    )
-                    f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{text}\n")
-
-            else:
-                # Centered karaoke-style
+            # --------------------------
+            # NON-MOTIVATIONAL (unchanged)
+            # --------------------------
+            if not is_motiv:
                 g_start = grp[0][0]
                 g_end   = grp[-1][1] + GROUP_HOLD_EXTRA
-                # Cap end so it doesn't overlap the next group
                 if next_start is not None:
                     g_end = min(g_end, max(g_start, next_start - 0.001))
                 if g_end <= g_start:
@@ -618,15 +554,88 @@ def write_ass_groups_karaoke(
                 start = srt_time_from_seconds(g_start)
                 end   = srt_time_from_seconds(g_end)
                 f.write(f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,{{\\an5}}{line_text}\n")
+                continue
 
-        # Footer
+            # --------------------------
+            # MOTIVATIONAL (new logic)
+            # --------------------------
+            merged: List[Tuple[float, float, str]] = []
+            for s, e, t in grp:
+                tok = (t or "").strip()
+                if re.fullmatch(r"[\.,!?;:]+", tok) and merged:
+                    ps, pe, pt = merged[-1]
+                    merged[-1] = (ps, max(pe, e), pt + tok)
+                else:
+                    merged.append((s, e, tok))
+            if not merged:
+                continue
+
+            g_start = merged[0][0]
+            g_end   = merged[-1][1] + GROUP_HOLD_EXTRA
+            if next_start is not None:
+                g_end = min(g_end, max(g_start, next_start - 0.001))
+            if g_end <= g_start:
+                g_end = g_start + 0.01
+
+            layout_lines = generate_layout([tok for (_s, _e, tok) in merged], play_res_x, play_res_y)
+            anchor_side = layout_lines[0]["anchor"]
+            align_tag = "\\an4" if anchor_side == "left" else "\\an6"
+
+            # === Dynamic vertical layout ===
+            # Start cluster roughly in middle of screen
+            total_height = sum(int(round(MOTIVATION_FONT_SIZE * it["scale"])) * 1.1 for it in layout_lines)
+            y_cursor = (play_res_y / 2.0) - (total_height / 2.0)
+
+            for line in layout_lines:
+                scale = line["scale"]
+                weight = line["weight"]
+                fonts = line["fonts"]
+                words = line["texts"]
+                fs = max(20, int(round(MOTIVATION_FONT_SIZE * scale)))
+                bflag = 1 if weight >= 600 else 0
+
+                # Horizontal inset: 2–10% inward from edge
+                pad_frac = random.choice([0.12, 0.16, 0.2, 0.24])
+                if anchor_side == "right":
+                    x_pos = play_res_x * (1.0 - pad_frac)
+                else:
+                    x_pos = play_res_x * pad_frac
+
+                # Build text string for this line
+                seg_parts = []
+                rel_ms = 0
+                for wi, tok in enumerate(words):
+                    font = fonts[min(wi, len(fonts)-1)]
+                    seg_parts.append(
+                        f"{{\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}"
+                        f"\\alpha&HFF&\\t({rel_ms},{rel_ms+1},\\alpha&H00&)}}{ass_escape(tok)}"
+                    )
+                    rel_ms += 120  # small incremental fade offset
+                    if wi < len(words) - 1:
+                        seg_parts.append(" ")
+
+                line_text = "".join(seg_parts)
+
+                start = srt_time_from_seconds(g_start)
+                end   = srt_time_from_seconds(g_end)
+                f.write(
+                    f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,"
+                    f"{{{align_tag}\\pos({x_pos:.1f},{y_cursor:.1f})}}{line_text}\n"
+                )
+
+                # Advance vertical cursor based on font size (tight stack)
+                y_cursor += fs
+
+
+        # Footer unchanged
         if footer_pos_y is not None and FOOTER_TEXT:
             cx = play_res_x / 2.0
             start = srt_time_from_seconds(0.0)
             end   = srt_time_from_seconds(24 * 3600.0)
             footer_payload = f"{{\\an2\\pos({cx:.1f},{footer_pos_y:.1f})}}{ass_escape(FOOTER_TEXT)}"
             f.write(f"Dialogue: 0,{start},{end},Footer,,0000,0000,0000,,{footer_payload}\n")
-            
+
+
 # -----------------------------
 # ====== MAIN RENDER BUILD ====
 # -----------------------------
@@ -645,7 +654,7 @@ def build_main_with_subs_footer_reveal(input_mp4: str, ass_path: str, output_mp4
 
     # Pre-process INPUT_MP4 only (grayscale/darken) using eq filter
     # Randomize grayscale strength between 40-60
-    gray_pct = random.uniform(40.0, 60)
+    gray_pct = random.uniform(60, 80)
     gray_amt = max(0.0, min(1.0, 1.0 - (gray_pct / 100.0)))  # saturation
     dark_b   = -normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_BRIGHTNESS)       # brightness (<= 0)
     dark_g   = 1.0 + normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_GAMMA)       # gamma (>= 1)

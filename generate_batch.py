@@ -46,7 +46,7 @@ def list_files_with_ext(root: str, exts: List[str]) -> List[str]:
     return sorted(out)
 
 """
-python generate_batch.py --count 1 --special-audio --special-audio-path Te_Conoci_Super_Slowed.mp3 --special-audio-peaktime 18
+python generate_batch.py --count 1 --special-audio --special-audio-path "TE CONOCÍ (Ultra Slowed).mp3" --special-audio-peaktime 23
 """
 
 def main() -> None:
