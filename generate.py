@@ -59,6 +59,7 @@ CANVAS_H               = 1920
 
 # --- Transcription ---
 STABLE_WHISPER_MODEL   = "base"
+MAX_WORDS_PER_GROUP    = 6
 
 # --- Caption styling (ASS) ---
 # Base font size for standard captions (non-motivational)
@@ -95,6 +96,11 @@ SPECIAL_AUDIO_PEAKTIME = 0.0  # seconds
 # --- Loudness targets (integrated LUFS) ---
 MP4_TARGET_LUFS        = -14.0
 MP3_TARGET_LUFS        = -21.0
+
+# --- Audio de-clicking ---
+# Short fades to eliminate clicks/buzz at joins and final tail
+AUDIO_BOUNDARY_FADE    = 0.030  # seconds (join between main and outro)
+FINAL_END_FADE         = 0.030  # seconds (final tail of full mix)
 
 """
 Removed older peak/mean helpers in favor of loudnorm two-pass only.
@@ -218,7 +224,7 @@ GROUP_HOLD_EXTRA       = 0.200
 # Amount of grayscale to apply (0=no change, 100=full grayscale)
 VIDEO_GRAY_0_100       = 50
 # Amount of darkening to apply (0=no change, 100=max darken)
-VIDEO_DARKEN_0_100     = 50
+VIDEO_DARKEN_0_100     = 0
 # Tunable max ranges for mapping 0–100 → eq params
 VIDEO_DARKEN_MAX_BRIGHTNESS = 0.35  # maps to brightness in [-max, 0]
 VIDEO_DARKEN_MAX_GAMMA      = 0.40  # maps to gamma in [1, 1+max]
@@ -347,7 +353,7 @@ def split_long_groups_via_ai(groups: List[List[Tuple[float, float, str]]], group
     # Build payload for groups needing split
     tasks = []
     for idx, grp in enumerate(groups):
-        if len(grp) > 10:
+        if len(grp) > MAX_WORDS_PER_GROUP:
             tokens = [t for (_s, _e, t) in grp]
             tasks.append({"index": idx, "tokens": tokens})
 
@@ -601,7 +607,7 @@ def build_main_with_subs_footer_reveal(input_mp4: str, ass_path: str, output_mp4
 
     # Pre-process INPUT_MP4 only (grayscale/darken) using eq filter
     # Randomize grayscale strength between 40-60
-    gray_pct = random.uniform(60.0, 80.0)
+    gray_pct = random.uniform(40.0, 60)
     gray_amt = max(0.0, min(1.0, 1.0 - (gray_pct / 100.0)))  # saturation
     dark_b   = -normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_BRIGHTNESS)       # brightness (<= 0)
     dark_g   = 1.0 + normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_GAMMA)       # gamma (>= 1)
@@ -738,17 +744,20 @@ def concat_and_mix_bgm(main_render_mp4: str, outro_mp4: str, bg_audio: str, out_
     filter_complex = (
         "[0:v]setsar=1:1,setdar=9/16,format=yuv420p[v0];"
         "[1:v]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1:1,setdar=9/16,format=yuv420p[v1];"
-        f"[0:a]{ln0},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,aresample=48000:async=1:first_pts=0[a0n];"
-        f"[1:a]{ln1},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,aresample=48000:async=1:first_pts=0[a1n];"
+        f"[0:a]{ln0},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,aresample=48000:async=1:first_pts=0,"
+        f"afade=t=out:st={max(0.0, main_len - AUDIO_BOUNDARY_FADE):.3f}:d={AUDIO_BOUNDARY_FADE:.3f}[a0n];"
+        f"[1:a]{ln1},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,aresample=48000:async=1:first_pts=0,"
+        f"afade=t=in:st=0:d={AUDIO_BOUNDARY_FADE:.3f}[a1n];"
         "[v0][a0n][v1][a1n]concat=n=2:v=1:a=1[vcat][acat];"
         f"{bg_chain};"
-        "[acat][bg]amix=inputs=2:duration=first:normalize=1:dropout_transition=0,aresample=async=1[aout]"
+        "[acat][bg]amix=inputs=2:duration=first:normalize=1:dropout_transition=0,aresample=async=1[aout];"
+        f"[aout]afade=t=out:st={max(0.0, (main_len + outro_len) - FINAL_END_FADE):.3f}:d={FINAL_END_FADE:.3f}[aoutf]"
     )
 
     cmd = (
         f'ffmpeg -y -i "{main_render_mp4}" -i "{outro_mp4}" {loop_flag} -i "{bg_path}" '
         f'-filter_complex "{filter_complex}" '
-        f'-map "[vcat]" -map "[aout]" '
+        f'-map "[vcat]" -map "[aoutf]" '
         f'-c:v libx264 -crf {X264_CRF} -preset {X264_PRESET} -pix_fmt yuv420p '
         f'-c:a aac -b:a {AUDIO_BITRATE} -movflags +faststart "{out_mp4}"'
     )
