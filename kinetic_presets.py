@@ -5,11 +5,11 @@ from PIL import ImageFont
 # === CONFIGURATION ===
 FONT_PATHS = {
     "Montserrat": "Montserrat-VariableFont_wght.ttf",
-    "Petit Formal Script": "PetitFormalScript-Regular.ttf",
+    "Petit Formal Script": "Lobster-Regular.ttf",
 }
 
 SCALE_MIN = 1.8
-SCALE_MAX = 3.6
+SCALE_MAX = 3.3
 BASE_VERTICAL_STEP = 0.05
 
 SCRIPT_FONT_PROB = 0.4
@@ -17,11 +17,11 @@ SPLIT_MODE_PROB = 0.5
 MULTI_COLUMN_PROB = 0.6
 DOUBLE_WORD_LINE_BASE = 0.7
 
-WIDTH_PADDING_PX = 15
-WIDTH_MULTIPLIER = 1.8
+WIDTH_PADDING_PX = 12
+WIDTH_MULTIPLIER = 2.2
 ANCHOR_CHOICES = ["left", "center", "right"]
 
-FONT_WEIGHTS = [500, 800, 900]
+FONT_WEIGHTS = [800, 900]
 TAIL_LETTERS = set("fgjkpqy")
 
 
@@ -57,27 +57,26 @@ def _measure_word_width(word: str, font_name: str, scale: float) -> float:
 def _rand_weight():
     return random.choice(FONT_WEIGHTS)
 
+def _scale_from_ratio(r: float, n_words: int) -> float:
+    """Deterministically map a 0–1 ratio to a scale within [SCALE_MIN, SCALE_MAX].
+
+    Applies the same global reduction factor used elsewhere so clusters and
+    singles remain visually consistent across long groups.
+    """
+    r = max(0.0, min(1.0, r))
+    base = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * r
+    adjust = 1.0 - (n_words / 24.0)
+    return round(base * adjust, 2)
+
 def _rand_scale(n_words: int) -> float:
-    """Return a random scale, biased toward the extremes."""
-    # Sample from uniform(0,1)
+    """Return a random scale, biased toward the extremes (for singles)."""
     r = random.random()
-
-    # Shape parameter: >1 => bias toward edges, =1 => uniform
-    shape = 2.2  # tweak: 1.8–3.0 gives nice contrast
-
-    # Map r to an edge-biased curve
-    # (pulls values toward 0 or 1)
+    shape = 2.2  # >1 => bias toward edges
     if r < 0.5:
         r = (2 * r) ** shape / 2
     else:
         r = 1 - ((2 * (1 - r)) ** shape) / 2
-
-    # Map to scale range
-    base = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * r
-
-    # Keep global scale reduction for many words
-    adjust = 1.0 - (n_words / 24.0)
-    return round(base * adjust, 2)
+    return _scale_from_ratio(r, n_words)
 
 def _rand_font():
     return "Petit Formal Script" if random.random() < SCRIPT_FONT_PROB else "Montserrat"
@@ -114,12 +113,19 @@ def generate_layout(words: List[str], play_res_x: int, play_res_y: int) -> List[
         avg_sep = BASE_VERTICAL_STEP * 1.4
 
         if i + 1 < n_words and random.random() < pair_prob:
-            shared_scale = _rand_scale(n_words)
+            # Enforce a strict ~60-30 big-to-small ratio within each cluster.
+            # One word is "big" (~0.60 of scale range), the other "small" (~0.30).
+            big_ratio = 0.60
+            small_ratio = 0.30
+            big_first = random.choice([True, False])
+
+            left_scale = _scale_from_ratio(big_ratio if big_first else small_ratio, n_words)
+            right_scale = _scale_from_ratio(small_ratio if big_first else big_ratio, n_words)
             left_text, right_text = words[i], words[i + 1]
             left_font, right_font = _rand_font(), _rand_font()
 
-            left_width_px = _measure_word_width(left_text, left_font, shared_scale)
-            right_width_px = _measure_word_width(right_text, right_font, shared_scale)
+            left_width_px = _measure_word_width(left_text, left_font, left_scale)
+            right_width_px = _measure_word_width(right_text, right_font, right_scale)
             inter_padding_px = 30
 
             # Total span and half-span in normalized coordinates
@@ -136,20 +142,31 @@ def generate_layout(words: List[str], play_res_x: int, play_res_y: int) -> List[
                 x_left_center += jitter
                 x_right_center += jitter
 
-            # Clamp to keep words visible (safety buffer)
-            margin_norm = 0.05  # 5% of screen width safe zone
+            # Clamp as a pair — move both together if out of bounds
+            margin_norm = 0.05
             min_x = -1.0 + margin_norm
             max_x = 1.0 - margin_norm
 
-            x_left_center = max(min_x, min(max_x, x_left_center))
-            x_right_center = max(min_x, min(max_x, x_right_center))
+            # Compute extreme edges (approx, since x is center)
+            left_edge  = x_left_center  - (left_width_px  / (2 * play_res_x))
+            right_edge = x_right_center + (right_width_px / (2 * play_res_x))
+
+            # If out of bounds, shift the entire pair inward equally
+            if left_edge < min_x:
+                shift = min_x - left_edge
+                x_left_center  += shift
+                x_right_center += shift
+            elif right_edge > max_x:
+                shift = max_x - right_edge
+                x_left_center  += shift
+                x_right_center += shift
 
             layout.append({
                 "text": left_text,
                 "x": round(x_left_center, 3),
                 "y": round(y_cursor, 3),
                 "font": left_font,
-                "scale": shared_scale,
+                "scale": left_scale,
                 "weight": _rand_weight(),
                 "split_mode": None,
             })
@@ -158,7 +175,7 @@ def generate_layout(words: List[str], play_res_x: int, play_res_y: int) -> List[
                 "x": round(x_right_center, 3),
                 "y": round(y_cursor, 3),
                 "font": right_font,
-                "scale": shared_scale,
+                "scale": right_scale,
                 "weight": _rand_weight(),
                 "split_mode": None,
             })

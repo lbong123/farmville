@@ -60,7 +60,10 @@ CANVAS_H               = 1920
 STABLE_WHISPER_MODEL   = "base"
 
 # --- Caption styling (ASS) ---
-CAPTION_FONT_SIZE      = 30
+# Base font size for standard captions (non-motivational)
+CAPTION_FONT_SIZE      = 50
+# Base font size for motivational words/groups (is_motiv)
+MOTIVATION_FONT_SIZE   = 30
 CAPTION_PRIMARY_COLOR  = "&H00FFFFFF"
 CAPTION_SECONDARY_COLOR= "&H00000000"
 CAPTION_OUTLINE_COLOR  = "&H00000000"
@@ -102,7 +105,7 @@ MONTSERRAT_WEIGHT      = 800   # Captions weight
 
 # --- Group rendering hold ---
 # Extra seconds to keep each word group on screen after its last word ends
-GROUP_HOLD_EXTRA       = 0.300
+GROUP_HOLD_EXTRA       = 0.200
 
 # --- Video grading (0–100 controls) ---
 # Amount of grayscale to apply (0=no change, 100=full grayscale)
@@ -130,8 +133,25 @@ def ffprobe_dims(path: str) -> Tuple[int, int]:
     proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed on {path}:\n{proc.stderr}")
-    w, h = proc.stdout.strip().split("x")
-    return int(w), int(h)
+
+    out = (proc.stdout or "").strip()
+    # Try to find the first WxH pattern robustly (handles extra lines/text)
+    m = re.search(r"(?m)(\d+)\s*[x,\s:]\s*(\d+)", out)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+
+    # Fallbacks: try first non-empty line, split by separators
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Accept common separators
+        for sep in ("x", ",", ";", " "):
+            parts = [p for p in line.split(sep) if p.strip()]
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                return int(parts[0]), int(parts[1])
+
+    raise ValueError(f"Unable to parse dimensions from ffprobe output for {path}: {out}")
 
 def ffprobe_duration(path: str) -> float:
     cmd = f'ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "{path}"'
@@ -192,62 +212,110 @@ def srt_time_from_seconds(t: float) -> str:
 def ass_escape(s: str) -> str:
     return s.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}")
 
-def clean_trailing_punct(word: str) -> str:
-    return re.sub(r'[\u002C\uFF0C\u002E\uFF0E\u0021\uFF01]+$', '', word or '')
-
-def read_tsv(tsv_path: str) -> List[Tuple[float, float, str]]:
-    with open(tsv_path, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f, delimiter="\t")
-        out = []
-        for row in reader:
-            try:
-                start = float(row.get("start") or row.get("from") or 0)
-                end   = float(row.get("end") or row.get("to") or start)
-                text  = (row.get("word") or row.get("token") or row.get("text") or "").strip()
-            except Exception:
-                continue
-            if not text:
-                continue
-            out.append((start, end, text))
-        return out
-
 # -----------------------------
-# === TIMING ADJUSTMENTS ======
+# === LONG GROUP SPLITTING ====
 # -----------------------------
 
-def extend_sentence_ends(words: List[Tuple[float, float, str]], extra: float = 0.300) -> List[Tuple[float, float, str]]:
-    """
-    Extend end times for words that appear to end a sentence by up to `extra` seconds,
-    without overlapping the start of the next word.
+def _join_tokens_natural(tokens: List[str]) -> str:
+    raw = " ".join(t.strip() for t in tokens if t and t.strip())
+    # Remove a single space before common punctuation
+    raw = re.sub(r"\s+([\.,!?;:\)\]\}\"])", r"\1", raw)
+    return raw.strip()
 
-    A word is considered a sentence end if its raw token ends with typical
-    sentence-terminating punctuation (., !, ?, …), optionally followed by quotes.
-    """
-    if not words:
-        return words
+def _fallback_chunk_indices(n: int, max_chunk: int = 10) -> List[Tuple[int, int]]:
+    """Split n items into contiguous chunks where each chunk has size <= max_chunk."""
+    idxs: List[Tuple[int, int]] = []
+    start = 0
+    while start < n:
+        end = min(n, start + max_chunk)
+        idxs.append((start, end - 1))
+        start = end
+    return idxs
 
-    out: List[Tuple[float, float, str]] = []
-    n = len(words)
-    for i, (s, e, t) in enumerate(words):
-        new_e = e
-        tok = (t or "").strip()
-        # Detect sentence-ending punctuation, allow trailing quotes
-        if re.search(r"[\.!?…,]+[\"'”’)]*$", tok):
-            if i + 1 < n:
-                next_start = words[i + 1][0]
-                # Do not overlap next word; leave tiny safety margin
-                cap = max(s, next_start - 0.001)
-                if cap > e:
-                    new_e = min(e + extra, cap)
+def split_long_groups_via_ai(groups: List[List[Tuple[float, float, str]]], group_strings: List[str]) -> Tuple[List[List[Tuple[float, float, str]]], List[str]]:
+    """Split any group with more than 10 words into subgroups via OpenAI, with a safe fallback.
+
+    Returns updated (groups, group_strings) with long groups replaced by their subgroups.
+    """
+    # Build payload for groups needing split
+    tasks = []
+    for idx, grp in enumerate(groups):
+        if len(grp) > 10:
+            tokens = [t for (_s, _e, t) in grp]
+            tasks.append({"index": idx, "tokens": tokens})
+
+    if not tasks:
+        return groups, group_strings
+
+    # Attempt OpenAI-assisted segmentation, else fallback to deterministic chunks
+    ai_results: dict[int, List[Tuple[int, int]]] = {}
+    try:
+        if load_dotenv is not None:
+            load_dotenv()
+        client = OpenAI()
+        prompt = (
+            "You will receive a JSON array named tasks. Each task has: index, tokens.\n"
+            "For each task, split the tokens into ordered, contiguous subgroups.\n"
+            "Rules: subgroups must cover all tokens in order, no overlaps, no omissions;\n"
+            "prefer natural phrase boundaries; each subgroup should be 6-10 tokens if possible,\n"
+            "and must be at most 10 tokens.\n"
+            "Return ONLY valid JSON of the form {\"results\":[{\"index\":int,\"ranges\":[[start,end],...]}...]},\n"
+            "using 0-based inclusive indices. No extra commentary.\n\n"
+            f"tasks = {json.dumps(tasks, ensure_ascii=False)}"
+        )
+        resp = client.responses.create(model="gpt-5", input=prompt)
+        data = json.loads(resp.output_text)
+        for item in data.get("results", []):
+            gi = int(item.get("index"))
+            ranges = []
+            for pair in (item.get("ranges") or []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    a, b = int(pair[0]), int(pair[1])
+                    if a <= b:
+                        ranges.append((a, b))
+            if ranges:
+                ai_results[gi] = ranges
+    except Exception:
+        ai_results = {}
+
+    # Rebuild groups with replacements
+    new_groups: List[List[Tuple[float, float, str]]] = []
+    new_group_strings: List[str] = []
+    for idx, grp in enumerate(groups):
+        if len(grp) <= 10:
+            new_groups.append(grp)
+            # keep original string if available, else rejoin
+            if idx < len(group_strings):
+                new_group_strings.append(group_strings[idx])
             else:
-                new_e = e + extra
+                new_group_strings.append(_join_tokens_natural([t for (_s, _e, t) in grp]))
+            continue
 
-        # Ensure non-zero positive duration when possible
-        if new_e <= s:
-            new_e = s + 0.01
+        # Long group: use AI ranges or fallback
+        tokens = [t for (_s, _e, t) in grp]
+        ranges = ai_results.get(idx) or _fallback_chunk_indices(len(tokens), max_chunk=10)
 
-        out.append((s, new_e, t))
-    return out
+        # Validate ranges cover all tokens contiguously and in order; else fallback
+        ok = True
+        covered = []
+        last = -1
+        for a, b in ranges:
+            if a != last + 1 or b < a or b >= len(tokens):
+                ok = False
+                break
+            covered.extend(range(a, b + 1))
+            last = b
+        if not ok or len(covered) != len(tokens):
+            ranges = _fallback_chunk_indices(len(tokens), max_chunk=10)
+
+        # Slice and append subgroups
+        for a, b in ranges:
+            sub = grp[a:b+1]
+            new_groups.append(sub)
+            new_group_strings.append(_join_tokens_natural([t for (_s, _e, t) in sub]))
+
+    return new_groups, new_group_strings
+
 # -----------------------------
 # ====== ASS GENERATION =======
 # -----------------------------
@@ -318,6 +386,14 @@ def write_ass_groups_karaoke(
 
             is_motiv = (idx < len(motivational) and motivational[idx])
 
+            # Determine the next group's earliest start to prevent overlap
+            next_start: Optional[float] = None
+            if idx + 1 < len(groups) and groups[idx + 1]:
+                try:
+                    next_start = float(groups[idx + 1][0][0])
+                except Exception:
+                    next_start = None
+
             if is_motiv:
                 # Merge punctuation tokens into previous word
                 merged: List[Tuple[float, float, str]] = []
@@ -333,6 +409,9 @@ def write_ass_groups_karaoke(
 
                 g_start = merged[0][0]
                 g_end   = merged[-1][1] + GROUP_HOLD_EXTRA
+                # Cap end so it doesn't overlap the next group
+                if next_start is not None:
+                    g_end = min(g_end, max(g_start, next_start - 0.001))
                 if g_end <= g_start:
                     g_end = g_start + 0.01
 
@@ -350,7 +429,8 @@ def write_ass_groups_karaoke(
 
                     cx = play_res_x / 2.0 + rel_x * (play_res_x / 2.0)
                     cy = play_res_y / 2.0 + rel_y * (play_res_y / 2.0)
-                    fs = max(6, int(round(CAPTION_FONT_SIZE * scale)))
+                    # Motivational text uses its own base size
+                    fs = max(6, int(round(MOTIVATION_FONT_SIZE * scale)))
                     bflag = 1 if weight >= 600 else 0
                     bord = outline_width * (0.5 if split_mode == "half_outline" else 1.0)
                     shad = shadow_depth
@@ -367,6 +447,9 @@ def write_ass_groups_karaoke(
                 # Centered karaoke-style
                 g_start = grp[0][0]
                 g_end   = grp[-1][1] + GROUP_HOLD_EXTRA
+                # Cap end so it doesn't overlap the next group
+                if next_start is not None:
+                    g_end = min(g_end, max(g_start, next_start - 0.001))
                 if g_end <= g_start:
                     g_end = g_start + 0.01
 
@@ -411,7 +494,7 @@ def build_main_with_subs_footer_reveal(input_mp4: str, ass_path: str, output_mp4
 
     # Pre-process INPUT_MP4 only (grayscale/darken) using eq filter
     # Randomize grayscale strength between 40-60
-    gray_pct = random.uniform(40.0, 60.0)
+    gray_pct = random.uniform(60.0, 80.0)
     gray_amt = max(0.0, min(1.0, 1.0 - (gray_pct / 100.0)))  # saturation
     dark_b   = -normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_BRIGHTNESS)       # brightness (<= 0)
     dark_g   = 1.0 + normalize_0_100(VIDEO_DARKEN_0_100, VIDEO_DARKEN_MAX_GAMMA)       # gamma (>= 1)
@@ -486,8 +569,11 @@ def main():
     extract_audio(INPUT_MP4, WORK_AUDIO_WAV)
     transcribe_to_tsv(WORK_AUDIO_WAV, TSV_PATH)
 
-    # Group words and classify motivational lines via OpenAI
+    # Group words
     groups, group_strings = group_words_by_punctuation(TSV_PATH)
+    # Split long groups (>10 words) into subgroups before classification
+    groups, group_strings = split_long_groups_via_ai(groups, group_strings)
+    # Now classify motivational lines via OpenAI
     if load_dotenv is not None:
         load_dotenv()
     client = OpenAI()
@@ -519,4 +605,5 @@ def main():
     concat_and_mix_bgm(MAIN_RENDER_MP4, OUTRO_MP4, BACKGROUND_AUDIO, FINAL_OUTPUT_MP4, total_dur)
 
 
-main()
+if __name__ == "__main__":
+    main()

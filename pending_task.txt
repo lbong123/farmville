@@ -12,3 +12,8 @@
     - worst case just settle for the existing config + focussed words
 
 - update generate to take in dynami cinptus and have a wrapper script which calls
+
+
+- normalise audios to a specific max volume
+- small clicking sounds for the clusters (at a set volume)
+- wpm calculations to decide whether somethign is slow enough

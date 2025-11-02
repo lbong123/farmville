@@ -72,12 +72,6 @@ def main() -> None:
         vid = random.choice(videos)
         aud = random.choice(audios)
 
-        # Unique run folder name
-        ts = time.strftime("%Y%m%d-%H%M%S")
-        run_name = f"run_{ts}_{i+1:02d}"
-        run_dir = os.path.join(args.outputs_dir, run_name)
-        os.makedirs(run_dir, exist_ok=True)
-
         # Derive output file name from pair
         vbase = os.path.splitext(os.path.basename(vid))[0]
         abase = os.path.splitext(os.path.basename(aud))[0]
@@ -88,10 +82,10 @@ def main() -> None:
         generate.INPUT_MP4 = vid
         # Keep the same outro as configured in generate.py
         generate.BACKGROUND_AUDIO = aud
-        generate.WORK_AUDIO_WAV = os.path.join(run_dir, "work_audio.wav")
-        generate.TSV_PATH = os.path.join(run_dir, "captions.tsv")
-        generate.ASS_PATH = os.path.join(run_dir, "captions.ass")
-        generate.MAIN_RENDER_MP4 = os.path.join(run_dir, "main_render.mp4")
+        generate.WORK_AUDIO_WAV = os.path.join("work_audio.wav")
+        generate.TSV_PATH = os.path.join("captions.tsv")
+        generate.ASS_PATH = os.path.join("captions.ass")
+        generate.MAIN_RENDER_MP4 = os.path.join("main_render.mp4")
         generate.FINAL_OUTPUT_MP4 = out_path
 
         print(f"\n=== [{i+1}/{args.count}] Video: {vid} | Audio: {aud} ===")
