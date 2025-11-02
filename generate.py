@@ -20,6 +20,7 @@ Pipeline v3.1:
 """
 
 import csv
+import os
 import re
 import shlex
 import subprocess
@@ -39,7 +40,7 @@ except Exception:
 # -----------------------------
 
 # --- Paths (stubs; all relative to project root) ---
-INPUT_MP4              = "You_re going to go through this pain.mp4"
+INPUT_MP4              = "videos\\2 options fail until success david goggins.mp4"
 OUTRO_MP4              = "outro.mp4"
 BACKGROUND_AUDIO       = "jhené aiko - stay ready (instrumental).mp3"
 WORK_AUDIO_WAV         = "work_audio.wav"
@@ -78,9 +79,115 @@ FOOTER_FONT_SIZE       = 20
 FOOTER_PADDING_ABOVE_VISIBLE_BOTTOM = 5  # px
 
 # --- Background audio mix ---
-BACKGROUND_VOLUME      = 0.70
 FADE_OUT_DURATION      = 1.0
 LOOP_BACKGROUND        = True
+
+# --- Special background audio alignment ---
+# When enabled, use SPECIAL_AUDIO_PATH as the background audio and align its
+# timeline so that at the exact moment the OUTRO starts, the background audio
+# is at SPECIAL_AUDIO_PEAKTIME seconds.
+# Example: if PEAKTIME=30s and the main clip is 10s, we start playing the
+# background at 20s so that at 10s (outro start) the bg audio hits 30s.
+SPECIAL_AUDIO          = False
+SPECIAL_AUDIO_PATH     = ""
+SPECIAL_AUDIO_PEAKTIME = 0.0  # seconds
+
+# --- Loudness targets (integrated LUFS) ---
+MP4_TARGET_LUFS        = -14.0
+MP3_TARGET_LUFS        = -21.0
+
+"""
+Removed older peak/mean helpers in favor of loudnorm two-pass only.
+"""
+
+def ffmpeg_loudnorm_measure(
+    path: str,
+    target_I: float,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+) -> Optional[dict]:
+    """Measure loudness parameters for two-pass loudnorm.
+
+    Returns a dict with keys: measured_I, measured_LRA, measured_TP, measured_thresh, offset
+    or None if measurement fails.
+    """
+    try:
+        afilters = []
+        if start is not None or end is not None:
+            a = max(0.0, float(start) if start is not None else 0.0)
+            if end is not None and end >= 0:
+                afilters.append(f"atrim=start={a:.3f}:end={float(end):.3f}")
+            else:
+                afilters.append(f"atrim=start={a:.3f}")
+            afilters.append("asetpts=PTS-STARTPTS")
+        afilters.append(f"loudnorm=I={target_I}:TP=-1.5:LRA=11:print_format=json")
+        af = ",".join(afilters)
+        cmd = f'ffmpeg -hide_banner -nostats -i "{path}" -map a:0 -af "{af}" -f null -'
+        proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        txt = (proc.stderr or "") + (proc.stdout or "")
+
+        def _grab(key: str) -> Optional[float]:
+            m = re.search(rf'"{key}"\s*:\s*([-\d\.]+)', txt)
+            return float(m.group(1)) if m else None
+
+        measured_I = _grab("input_i")
+        measured_LRA = _grab("input_lra")
+        measured_TP = _grab("input_tp")
+        measured_thresh = _grab("input_thresh")
+        offset = _grab("target_offset")
+
+        if None in (measured_I, measured_LRA, measured_TP, measured_thresh, offset):
+            return None
+        return {
+            "measured_I": measured_I,
+            "measured_LRA": measured_LRA,
+            "measured_TP": measured_TP,
+            "measured_thresh": measured_thresh,
+            "offset": offset,
+        }
+    except Exception:
+        return None
+
+def build_loudnorm_second_pass_args(target_I: float, meas: Optional[dict]) -> str:
+    base = f"loudnorm=I={target_I}:TP=-1.5:LRA=11:"
+    if not meas:
+        return base + "print_format=summary"
+    return (
+        base
+        + f"measured_I={meas['measured_I']}:"
+        + f"measured_LRA={meas['measured_LRA']}:"
+        + f"measured_TP={meas['measured_TP']}:"
+        + f"measured_thresh={meas['measured_thresh']}:"
+        + f"offset={meas['offset']}:"
+        + "linear=true:print_format=summary"
+    )
+
+# -----------------------------
+# ====== FILENAME HELPERS =====
+# -----------------------------
+
+def safe_filename_from_pair(video_path: str, audio_path: str, ext: str = ".mp4") -> str:
+    vb = os.path.splitext(os.path.basename(video_path))[0]
+    ab = os.path.splitext(os.path.basename(audio_path))[0]
+    name = f"{vb}__{ab}"
+    # Replace invalid filesystem characters with underscore
+    name = re.sub(r"[^A-Za-z0-9 _\.-]", "_", name)
+    # Collapse multiple underscores/spaces
+    name = re.sub(r"[ _]+", " ", name).strip()
+    name = name.replace(" ", "_")
+    # Limit length
+    if len(name) > 120:
+        name = name[:120]
+    return name + ext
+
+def ensure_unique_output_path(dir_path: str, filename: str) -> str:
+    base, ext = os.path.splitext(filename)
+    candidate = os.path.join(dir_path, filename)
+    idx = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(dir_path, f"{base}_{idx}{ext}")
+        idx += 1
+    return candidate
 
 # --- Encoding settings ---
 X264_CRF               = 20
@@ -538,18 +645,108 @@ def concat_and_mix_bgm(main_render_mp4: str, outro_mp4: str, bg_audio: str, out_
     if total_duration <= 0:
         total_duration = 99999
 
+    # Determine which background audio to use
+    bg_path = SPECIAL_AUDIO_PATH if SPECIAL_AUDIO and SPECIAL_AUDIO_PATH else bg_audio
+
+    # For alignment, find the actual time when outro starts in the concatenation
+    # Use the main render duration for precise alignment
+    try:
+        main_len = ffprobe_duration(main_render_mp4)
+    except Exception:
+        main_len = max(0.0, total_duration - ffprobe_duration(outro_mp4))
+
+    # Compute offset so that at t=main_len (outro start), bg audio is at SPECIAL_AUDIO_PEAKTIME
+    # offset = PEAKTIME - main_len
+    align = SPECIAL_AUDIO and SPECIAL_AUDIO_PEAKTIME is not None
+    offset = (SPECIAL_AUDIO_PEAKTIME - main_len) if align else 0.0
+
     loop_flag = "-stream_loop -1" if LOOP_BACKGROUND else ""
+
+    # We will loudness-normalize program audio (main+outro) to MP4_TARGET_LUFS
+    # and the background audio to MP3_TARGET_LUFS using two-pass loudnorm where possible.
+    try:
+        outro_len = ffprobe_duration(outro_mp4)
+    except Exception:
+        outro_len = max(0.0, total_duration - main_len)
+
+    # Background segment peak depending on alignment/offset
+    bg_seg_start: Optional[float] = None
+    bg_seg_end: Optional[float] = None
+    if align and offset >= 0:
+        bg_seg_start = offset
+        bg_seg_end = offset + total_duration
+    elif align and offset < 0:
+        # Only a portion of bg audio is used after the delay
+        bg_seg_start = 0.0
+        bg_seg_end = max(0.0, total_duration + offset)
+    else:
+        bg_seg_start = 0.0
+        bg_seg_end = total_duration
+
+    # Precompute loudnorm measurements for two-pass normalization
+    prog0_meas = ffmpeg_loudnorm_measure(main_render_mp4, MP4_TARGET_LUFS)
+    prog1_meas = ffmpeg_loudnorm_measure(outro_mp4, MP4_TARGET_LUFS)
+
+    # If there is leading silence due to negative offset, include it in the average
+    used_duration = None
+    if align and offset < 0:
+        used_duration = max(0.0, total_duration + offset)
+    else:
+        used_duration = bg_seg_end - (bg_seg_start or 0.0)
+    used_duration = max(0.0, used_duration)
+
+    # Nothing to adjust here for gain; fade still uses total_duration.
+
+    # Compute volume adjustment in dB
+    # No debug or computed gain; normalization is done by loudnorm in graph.
+
+    # Build background audio filter based on offset sign
+    fade_start = max(0.0, total_duration - FADE_OUT_DURATION)
+    if align and offset >= 0:
+        # Start reading bg audio from 'offset' seconds
+        bg_meas = ffmpeg_loudnorm_measure(bg_path, MP3_TARGET_LUFS, start=offset, end=offset + total_duration)
+        bg_ln = build_loudnorm_second_pass_args(MP3_TARGET_LUFS, bg_meas)
+        bg_chain = (
+            f"[2:a]atrim=start={offset:.3f}:end={offset + total_duration:.3f},"
+            "asetpts=PTS-STARTPTS,"
+            f"{bg_ln},"
+            "aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,"
+            f"afade=t=out:st={fade_start:.3f}:d={FADE_OUT_DURATION:.3f}[bg]"
+        )
+    elif align and offset < 0:
+        # Need leading silence so that at t=main_len, bg reaches PEAKTIME
+        delay_ms = int(round((-offset) * 1000))
+        used = max(0.0, total_duration + offset)
+        bg_meas = ffmpeg_loudnorm_measure(bg_path, MP3_TARGET_LUFS, start=0.0, end=used)
+        bg_ln = build_loudnorm_second_pass_args(MP3_TARGET_LUFS, bg_meas)
+        bg_chain = (
+            f"[2:a]atrim=0:{used:.3f},asetpts=PTS-STARTPTS,{bg_ln},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,adelay={delay_ms}:all=1,"
+            f"afade=t=out:st={fade_start:.3f}:d={FADE_OUT_DURATION:.3f}[bg]"
+        )
+    else:
+        # Default behavior (no special alignment)
+        bg_meas = ffmpeg_loudnorm_measure(bg_path, MP3_TARGET_LUFS, start=0.0, end=total_duration)
+        bg_ln = build_loudnorm_second_pass_args(MP3_TARGET_LUFS, bg_meas)
+        bg_chain = (
+            f"[2:a]atrim=0:{total_duration:.3f},asetpts=PTS-STARTPTS,{bg_ln},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,"
+            f"afade=t=out:st={fade_start:.3f}:d={FADE_OUT_DURATION:.3f}[bg]"
+        )
+
+    # Build program loudnorm with two-pass params when available
+    ln0 = build_loudnorm_second_pass_args(MP4_TARGET_LUFS, prog0_meas)
+    ln1 = build_loudnorm_second_pass_args(MP4_TARGET_LUFS, prog1_meas)
     filter_complex = (
         "[0:v]setsar=1:1,setdar=9/16,format=yuv420p[v0];"
         "[1:v]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1:1,setdar=9/16,format=yuv420p[v1];"
-        "[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[vcat][acat];"
-        f"[2:a]volume={BACKGROUND_VOLUME},asetpts=PTS-STARTPTS,atrim=0:{total_duration:.3f},"
-        f"afade=t=out:st={max(0.0, total_duration - FADE_OUT_DURATION):.3f}:d={FADE_OUT_DURATION:.3f}[bg];"
-        "[acat][bg]amix=inputs=2:duration=first:dropout_transition=0,aresample=async=1[aout]"
+        f"[0:a]{ln0},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,aresample=48000:async=1:first_pts=0[a0n];"
+        f"[1:a]{ln1},aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,aresample=48000:async=1:first_pts=0[a1n];"
+        "[v0][a0n][v1][a1n]concat=n=2:v=1:a=1[vcat][acat];"
+        f"{bg_chain};"
+        "[acat][bg]amix=inputs=2:duration=first:normalize=1:dropout_transition=0,aresample=async=1[aout]"
     )
 
     cmd = (
-        f'ffmpeg -y -i "{main_render_mp4}" -i "{outro_mp4}" {loop_flag} -i "{bg_audio}" '
+        f'ffmpeg -y -i "{main_render_mp4}" -i "{outro_mp4}" {loop_flag} -i "{bg_path}" '
         f'-filter_complex "{filter_complex}" '
         f'-map "[vcat]" -map "[aout]" '
         f'-c:v libx264 -crf {X264_CRF} -preset {X264_PRESET} -pix_fmt yuv420p '
