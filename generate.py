@@ -557,7 +557,7 @@ def write_ass_groups_karaoke(
                 continue
 
             # --------------------------
-            # MOTIVATIONAL (new logic)
+            # MOTIVATIONAL (karaoke + layout using real TSV timings)
             # --------------------------
             merged: List[Tuple[float, float, str]] = []
             for s, e, t in grp:
@@ -586,6 +586,9 @@ def write_ass_groups_karaoke(
             total_height = sum(int(round(MOTIVATION_FONT_SIZE * it["scale"])) * 1.1 for it in layout_lines)
             y_cursor = (play_res_y / 2.0) - (total_height / 2.0)
 
+            # Preserve the actual token timings from the TSV (merged order)
+            seq_times: List[Tuple[float, float, str]] = [(float(s), float(e), t) for (s, e, t) in merged]
+            t_idx = 0
             for line in layout_lines:
                 scale = line["scale"]
                 weight = line["weight"]
@@ -601,25 +604,30 @@ def write_ass_groups_karaoke(
                 else:
                     x_pos = play_res_x * pad_frac
 
-                # Build text string for this line
-                seg_parts = []
-                rel_ms = 0
+                # Build progressive reveal using real word timings
+                seg_parts: List[str] = []
                 for wi, tok in enumerate(words):
                     font = fonts[min(wi, len(fonts)-1)]
+                    # Map next token timing from the merged sequence
+                    if t_idx < len(seq_times):
+                        s_f, e_f, _orig = seq_times[t_idx]
+                    else:
+                        # Safety fallback: no timing left; keep at group start
+                        s_f, e_f = g_start, g_start
+                    rel_ms = max(0, int(round((s_f - g_start) * 1000)))
                     seg_parts.append(
-                        f"{{\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}"
-                        f"\\alpha&HFF&\\t({rel_ms},{rel_ms+1},\\alpha&H00&)}}{ass_escape(tok)}"
+                        f"{{\\fn{ass_escape(font)}\\fs{fs}\\b{bflag}\\alpha&HFF&\\t({rel_ms},{rel_ms+1},\\alpha&H00&)}}{ass_escape(tok)}"
                     )
-                    rel_ms += 120  # small incremental fade offset
                     if wi < len(words) - 1:
                         seg_parts.append(" ")
+                    t_idx += 1
 
                 line_text = "".join(seg_parts)
 
                 start = srt_time_from_seconds(g_start)
                 end   = srt_time_from_seconds(g_end)
                 f.write(
-                    f"Dialogue: 0,{start},{end},Sub,,0000,0000,0000,,"
+                    f"Dialogue: 0,{start},{end},SubBig,,0000,0000,0000,,"
                     f"{{{align_tag}\\pos({x_pos:.1f},{y_cursor:.1f})}}{line_text}\n"
                 )
 
